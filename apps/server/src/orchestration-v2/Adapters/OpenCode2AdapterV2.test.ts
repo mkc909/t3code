@@ -29,6 +29,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -4270,15 +4271,56 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("fails a turn as retryable only once the reconnect budget is spent", () =>
+    Effect.gen(function* () {
+      const stalledAttempt = [
+        out("event.subscribe"),
+        out("session.active"),
+        reply("session.active", "<hang>"),
+      ] as const;
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          { type: "runtime_exit", status: "success" },
+          ...stalledAttempt,
+          ...stalledAttempt,
+          ...stalledAttempt,
+          ...stalledAttempt,
+        ],
+        { external: true },
+      );
+      const ended = yield* Deferred.make<void>();
+      const terminal = yield* terminalOf(runtime).pipe(
+        Effect.tap(() => Deferred.succeed(ended, undefined)),
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      yield* TestClock.adjust("2 minutes");
+      assert.isTrue(Option.isNone(yield* Deferred.poll(ended)));
+      yield* TestClock.adjust("3 minutes");
+      const event = yield* Fiber.join(terminal);
+      assert.equal(event?.status, "failed");
+      assert.deepEqual(event?.failure, {
+        class: "transport_error",
+        code: null,
+        message: "The OpenCode event stream was lost and could not reconnect.",
+        retryable: true,
+      });
+    }).pipe(Effect.scoped),
+  );
+
+  const externalReconnectDelays = [5, 10, 20, 40, 60, 60, 60];
+
   it.effect.each([
     {
       server: "an external server keeps rejecting requests",
       external: true,
       status: 503,
-      tries: 5,
+      delays: externalReconnectDelays,
     },
-    { server: "an owned server rejects its credentials", external: false, status: 401, tries: 1 },
-  ])("bounds recovery when $server", ({ external, status, tries }) =>
+    { server: "an owned server rejects its credentials", external: false, status: 401, delays: [] },
+  ])("bounds recovery when $server", ({ external, status, delays }) =>
     Effect.gen(function* () {
       const attempts = yield* Queue.unbounded<void>();
       const { runtime, thread } = yield* resumed(
@@ -4286,7 +4328,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           { type: "runtime_exit", status: "success" },
-          ...Array.from({ length: tries }, () => [
+          ...Array.from({ length: delays.length + 1 }, () => [
             out("event.subscribe"),
             out("session.active"),
             reply("session.active", { status, body: { message: "Unavailable" } }),
@@ -4302,11 +4344,12 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       );
       const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
       yield* runtime.startTurn(turnInput(thread));
-      for (let attempt = 1; attempt < tries; attempt += 1) {
+      for (const delay of delays) {
         yield* Queue.take(attempts);
-        yield* TestClock.adjust("2 seconds");
+        yield* TestClock.adjust(Duration.seconds(delay));
       }
       yield* Queue.take(attempts);
+      if (external) yield* TestClock.adjust("45 seconds");
       assert.equal((yield* Fiber.join(terminal))?.status, "failed");
     }),
   );
@@ -5220,7 +5263,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     "settles %s native image tasks when reconnect attempts fail",
     (owner) =>
       Effect.gen(function* () {
-        const attempts = yield* Effect.forEach([0, 1, 2, 3, 4], () => Deferred.make<void>());
+        const attempts = yield* Effect.forEach(
+          Array.from({ length: externalReconnectDelays.length + 1 }),
+          () => Deferred.make<void>(),
+        );
         let count = 0;
         let failures = 0;
         const borrowers = {
@@ -5272,10 +5318,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         const events = yield* runtime.events.pipe(Stream.runCollect, Effect.forkScoped);
         yield* runtime.startTurn(withLineage(thread));
         yield* Deferred.await(attempts[0]!);
-        for (const attempt of attempts.slice(1)) {
-          yield* TestClock.adjust("2 seconds");
-          yield* Deferred.await(attempt);
+        for (const [index, delay] of externalReconnectDelays.entries()) {
+          yield* TestClock.adjust(Duration.seconds(delay));
+          yield* Deferred.await(attempts[index + 1]!);
         }
+        yield* TestClock.adjust("45 seconds");
         const collected = yield* Fiber.join(events);
         assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(thread));
         assert.isTrue(
