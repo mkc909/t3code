@@ -645,7 +645,9 @@ const INTERRUPT_TIMEOUT = 10_000;
 const INSTRUCTIONS_KEY = "t3-code";
 const RECONNECT_ATTEMPTS = 5;
 const RECONNECT_DELAY = "2 seconds";
-const RECONCILE_TIMEOUT = "15 seconds";
+const EXTERNAL_RECONNECT_BUDGET = "5 minutes";
+const EXTERNAL_RECONNECT_DELAY = "5 seconds";
+const EXTERNAL_RECONCILE_TIMEOUT = "60 seconds";
 const RECONNECT_WAIT = "30 seconds";
 const OWNED_RECONNECT_SCHEDULE = Schedule.exponential(RECONNECT_DELAY).pipe(
   Schedule.modifyDelay(({ duration }) =>
@@ -3648,11 +3650,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     // Terminal events are volatile; reconnects lose events and restarted servers cannot end lost executions.
     let streamFailure: string | undefined;
     let reconnected = yield* Deferred.make<void>();
-    const failAll = Effect.fnUntraced(function* (message: string) {
+    const failAll = Effect.fnUntraced(function* (message: string, retryable: boolean) {
       streamFailure = message;
       yield* Deferred.succeed(reconnected, undefined);
       for (const state of threads.values()) {
-        const failure = makeProviderFailure({ message, class: "transport_error" });
+        const failure = makeProviderFailure({ message, class: "transport_error", retryable });
         yield* finishTurn(state, { status: "failed", failure }, "broken");
       }
       for (const state of threads.values()) {
@@ -3933,7 +3935,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
     });
 
-    const reconnect = Effect.gen(function* () {
+    const reconnectOnce = Effect.gen(function* () {
       // Release the borrow on every failure, including reconnect interruption, so spawned servers can idle-stop.
       const scope = yield* Scope.make();
       const { next, stream } = yield* Effect.gen(function* () {
@@ -3976,19 +3978,49 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       // An owned process's exit, rather than a read deadline, bounds recovery; the bounded retry
       // below then borrows a restarted server. HTTP waits stay outside the event lock so Stop can still settle.
       yield* next.processExit === undefined
-        ? reconcile().pipe(Effect.timeout(RECONCILE_TIMEOUT))
+        ? reconcile().pipe(Effect.timeout(EXTERNAL_RECONCILE_TIMEOUT))
         : whileAlive(next.processExit, reconcile());
       return stream;
-    }).pipe(
-      // Borrows and process exits stay bounded; only a live owned process is waited on above.
-      Effect.retry({
-        times: RECONNECT_ATTEMPTS - 1,
-        schedule: Schedule.spaced(RECONNECT_DELAY),
-        ...(connection.processExit === undefined
-          ? {}
-          : { while: (error: unknown) => !isPermanentRecoveryError(error) }),
-      }),
-    );
+    });
+
+    const reconnect = Effect.fn("OpenCode2Adapter.reconnect")(function* (external: boolean) {
+      let attempts = 0;
+      const attempt = Effect.suspend(() => {
+        const attemptNumber = ++attempts;
+        return Effect.logInfo("Reconnecting to the OpenCode event stream.", {
+          attempt: attemptNumber,
+        }).pipe(
+          Effect.andThen(reconnectOnce),
+          Effect.tapCause((cause) =>
+            Effect.logWarning("An OpenCode event stream reconnect attempt failed.", cause).pipe(
+              Effect.annotateLogs({ attempt: attemptNumber, errorTag: causeErrorTag(cause) }),
+            ),
+          ),
+        );
+      });
+      // The external deadline holds stalled turns without interrupting recovery of an owned process.
+      const retry = external
+        ? attempt.pipe(
+            Effect.retry({
+              schedule: Schedule.exponential(EXTERNAL_RECONNECT_DELAY).pipe(
+                Schedule.modifyDelay(({ duration }) =>
+                  Effect.succeed(Duration.min(duration, Duration.seconds(60))),
+                ),
+              ),
+            }),
+            Effect.timeout(EXTERNAL_RECONNECT_BUDGET),
+          )
+        : attempt.pipe(
+            Effect.retry({
+              times: RECONNECT_ATTEMPTS - 1,
+              schedule: Schedule.spaced(RECONNECT_DELAY),
+              while: (error: unknown) => !isPermanentRecoveryError(error),
+            }),
+          );
+      return yield* retry.pipe(
+        Effect.tap(() => Effect.logInfo("Reconnected to the OpenCode event stream.", { attempts })),
+      );
+    });
 
     let currentScope = initial.scope;
     yield* Effect.addFinalizer(() => Scope.close(currentScope, Exit.void));
@@ -4022,7 +4054,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             streamFailure = "The OpenCode event stream was lost. Reconnecting.";
             yield* Effect.logWarning("Lost the OpenCode event stream; reconnecting.");
             // Failures may contain URLs or response text; annotate only the tag and keep details in cause.
-            const next = yield* reconnect.pipe(
+            const external = connection.processExit === undefined;
+            const next = yield* reconnect(external).pipe(
               Effect.tapCause((cause) =>
                 Effect.logWarning(
                   "Could not reconnect to the OpenCode event stream; failing the session.",
@@ -4033,7 +4066,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             );
             if (next._tag === "None") {
               return yield* lock.withPermit(
-                failAll("The OpenCode event stream was lost and could not reconnect."),
+                failAll("The OpenCode event stream was lost and could not reconnect.", external),
               );
             }
             streamFailure = undefined;
@@ -4913,13 +4946,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             policy,
             threadInput.threadId,
           );
-          const title = threadInput.title?.trim() || undefined;
-          // A session created with a title is never titled by OpenCode's own model.
+          // A session created with a title is never titled by OpenCode's own model, so leave it unset.
           const created = yield* client.session.create({
             location: Location.PublicRef.make({ directory: AbsolutePath.make(directory) }),
             model,
             permissions,
-            ...(title === undefined ? {} : { title }),
           });
           const createdAt = yield* DateTime.now;
           const providerThread: OrchestrationV2ProviderThread = {
@@ -4947,7 +4978,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               id: created.id,
               model: created.model,
               agent: created.agent,
-              title: title ?? created.title,
+              title: created.title,
               permissions,
             },
             directory,
@@ -5099,10 +5130,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               }
               // Refresh stale mode rules; running subagent updates are best effort because they outlive this turn.
               yield* writeRules(state, turnInput.runtimePolicy);
-              yield* writeTitle(state, turnInput.appThread.title).pipe(
-                Effect.timeout(REQUEST_REPLY_TIMEOUT),
-                Effect.ignore({ log: true }),
-              );
+              // A root thread's seed or generated title is left to OpenCode, which titles the session itself.
+              if (
+                turnInput.appThread.titleRenamed === true ||
+                turnInput.appThread.lineage.parentThreadId !== null
+              ) {
+                yield* writeTitle(state, turnInput.appThread.title).pipe(
+                  Effect.timeout(REQUEST_REPLY_TIMEOUT),
+                  Effect.ignore({ log: true }),
+                );
+              }
               for (const call of runningCalls(state)) {
                 if (call.child === undefined) continue;
                 yield* writeRules(call.child, turnInput.runtimePolicy).pipe(
