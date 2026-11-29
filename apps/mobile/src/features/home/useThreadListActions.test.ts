@@ -235,6 +235,22 @@ describe("thread list operation permissions", () => {
 });
 
 describe("pinned thread operation permissions", () => {
+  it("rejects a move before mutation when the visible triage order is customized", async () => {
+    const moved = makeThread({ pinnedAt: "2026-09-02T00:00:00.000Z", pinOrderKey: "m" });
+    state.shells = [
+      moved,
+      makeThread({
+        id: ThreadId.make("other-thread"),
+        environmentId: otherEnvironmentId,
+        pinnedAt: "2026-09-02T00:00:00.000Z",
+        pinOrderKey: "g",
+      }),
+    ];
+    expect(
+      await useThreadListActions({ canReorderThreads: () => false }).moveThread(moved, "up"),
+    ).toBe(false);
+    expect(state.requests).toEqual([]);
+  });
   it("checks every materialization target before writing any keys", async () => {
     const moved = makeThread({ pinnedAt: "2026-09-02T00:00:00.000Z" });
     state.shells = [

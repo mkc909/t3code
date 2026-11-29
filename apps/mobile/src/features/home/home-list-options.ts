@@ -1,3 +1,7 @@
+import {
+  normalizeThreadTriageFilters,
+  normalizeThreadTriageSort,
+} from "@t3tools/client-runtime/state/thread-triage";
 import type { EnvironmentId, SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { DEFAULT_SIDEBAR_PROJECT_SORT_ORDER } from "@t3tools/contracts";
 import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
@@ -11,6 +15,8 @@ import type { HomeProjectSortOrder } from "./homeThreadList";
 export interface HomeListOptions {
   readonly selectedEnvironmentId: EnvironmentId | null;
   readonly selectedProjectKey: string | null;
+  readonly statusFilters: ReturnType<typeof normalizeThreadTriageFilters>;
+  readonly statusSort: ReturnType<typeof normalizeThreadTriageSort>;
   readonly projectSortOrder: HomeProjectSortOrder;
 }
 
@@ -22,6 +28,8 @@ function defaultHomeListOptions(filters?: ThreadListFilters): HomeListOptions {
   return {
     selectedEnvironmentId: filters?.environmentId ?? null,
     selectedProjectKey: filters?.projectKey ?? null,
+    statusFilters: normalizeThreadTriageFilters(filters?.statusFilters),
+    statusSort: normalizeThreadTriageSort(filters?.statusSort),
     projectSortOrder:
       DEFAULT_SIDEBAR_PROJECT_SORT_ORDER === "manual"
         ? "updated_at"
@@ -57,12 +65,16 @@ export function HomeListOptionsProvider({
     registry.set(optionsAtom, next);
     if (
       next.selectedEnvironmentId !== current.selectedEnvironmentId ||
-      next.selectedProjectKey !== current.selectedProjectKey
+      next.selectedProjectKey !== current.selectedProjectKey ||
+      next.statusFilters !== current.statusFilters ||
+      next.statusSort !== current.statusSort
     ) {
       savePreferences({
         threadListFilters: {
           environmentId: next.selectedEnvironmentId,
           projectKey: next.selectedProjectKey,
+          statusFilters: next.statusFilters,
+          statusSort: next.statusSort,
         },
       });
     }
@@ -106,5 +118,8 @@ export function useHomeListOptions(availableEnvironmentIds: ReadonlySet<Environm
     setSelectedEnvironmentId,
     setSelectedProjectKey,
     setProjectSortOrder,
+    setStatusFilters: (statusFilters: HomeListOptions["statusFilters"]) =>
+      updateOptions({ statusFilters }),
+    setStatusSort: (statusSort: HomeListOptions["statusSort"]) => updateOptions({ statusSort }),
   } as const;
 }

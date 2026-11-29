@@ -48,7 +48,11 @@ import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { requestThreadMessageJump } from "./threadMessageJump";
 import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
 import { useHomeListOptions } from "../home/home-list-options";
-import { buildHomeListFilterMenu } from "../home/home-list-filter-menu";
+import {
+  STATUS_OPTIONS,
+  toggleStatus,
+  buildHomeListFilterMenu,
+} from "../home/home-list-filter-menu";
 import { buildHomeProjectScopes } from "../home/homeThreadList";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "../home/thread-swipe-actions";
 import { usePendingTaskListActions } from "../home/usePendingTaskListActions";
@@ -154,20 +158,7 @@ function ThreadNavigationSidebarPane(
   const searchBarRef = useRef<SearchBarCommands>(null);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const sidebarScrollGesture = useNativeGesture();
-  const {
-    archiveThread,
-    confirmDeleteThread,
-    settleThread,
-    snoozeThread,
-    unsnoozeThread,
-    unsettleThread,
-    pinThread,
-    unpinThread,
-    setThreadAutoSettle,
-    moveThread,
-    renameThread,
-    regenerateThreadTitle,
-  } = useThreadListActions();
+
   const pendingTasks = usePendingNewTasks();
   const activeNewTask = useActiveNewTask();
   const queuedThreadKeys = useQueuedThreadKeys();
@@ -184,8 +175,29 @@ function ThreadNavigationSidebarPane(
   const availableEnvironmentIds = new Set(
     environments.map((environment) => environment.environmentId),
   );
-  const { options, setSelectedEnvironmentId, setSelectedProjectKey } =
-    useHomeListOptions(availableEnvironmentIds);
+  const {
+    options,
+    setSelectedEnvironmentId,
+    setSelectedProjectKey,
+    setStatusFilters,
+    setStatusSort,
+  } = useHomeListOptions(availableEnvironmentIds);
+  const {
+    archiveThread,
+    confirmDeleteThread,
+    settleThread,
+    snoozeThread,
+    unsnoozeThread,
+    unsettleThread,
+    pinThread,
+    unpinThread,
+    setThreadAutoSettle,
+    moveThread,
+    renameThread,
+    regenerateThreadTitle,
+  } = useThreadListActions({
+    canReorderThreads: () => options.statusFilters === null && options.statusSort === "default",
+  });
   const searchEnvironmentIds =
     options.selectedEnvironmentId === null
       ? workspaceEnvironments
@@ -296,6 +308,8 @@ function ThreadNavigationSidebarPane(
     contentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
+    statusFilters: options.statusFilters,
+    statusSort: options.statusSort,
     threads,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,
@@ -334,6 +348,38 @@ function ThreadNavigationSidebarPane(
         ]
       : threadListV2Items;
   const listMenuActions = [
+    {
+      id: "status",
+      title: "Status",
+      subactions: [
+        {
+          id: "status:all",
+          title: "All statuses",
+          state: options.statusFilters === null ? ("on" as const) : ("off" as const),
+        },
+        ...STATUS_OPTIONS.map(({ id, title }) => ({
+          id: `status:${id}`,
+          title,
+          state: options.statusFilters?.includes(id) ? ("on" as const) : ("off" as const),
+        })),
+      ],
+    },
+    {
+      id: "sort",
+      title: "Thread order",
+      subactions: [
+        {
+          id: "sort:default",
+          title: "Default",
+          state: options.statusSort === "default" ? ("on" as const) : ("off" as const),
+        },
+        {
+          id: "sort:attention-first",
+          title: "Attention first",
+          state: options.statusSort === "attention-first" ? ("on" as const) : ("off" as const),
+        },
+      ],
+    },
     {
       id: "environment",
       title: "Environment",
@@ -382,6 +428,19 @@ function ThreadNavigationSidebarPane(
     readonly nativeEvent: { readonly event: string };
   }) => {
     const event = nativeEvent.event;
+    if (event === "status:all") {
+      setStatusFilters(null);
+      return;
+    }
+    if (event.startsWith("status:")) {
+      const option = STATUS_OPTIONS.find((item) => `status:${item.id}` === event);
+      if (option) setStatusFilters(toggleStatus(options.statusFilters, option.id));
+      return;
+    }
+    if (event === "sort:default" || event === "sort:attention-first") {
+      setStatusSort(event.slice(5) as "default" | "attention-first");
+      return;
+    }
     if (event === "environment:all") {
       setSelectedEnvironmentId(null);
       return;
@@ -593,9 +652,11 @@ function ThreadNavigationSidebarPane(
             pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
             autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
             reorderSupported={
-              item.item.pinned
+              options.statusFilters === null &&
+              options.statusSort === "default" &&
+              (item.item.pinned
                 ? pinReorderEnvironmentIds.has(thread.environmentId)
-                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId)
+                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId))
             }
             canMoveUp={item.canMoveUp}
             canMoveDown={item.canMoveDown}
@@ -656,7 +717,11 @@ function ThreadNavigationSidebarPane(
         );
     }
   };
-  const filterCustomized = options.selectedEnvironmentId !== null || selectedProjectKey !== null;
+  const filterCustomized =
+    options.selectedEnvironmentId !== null ||
+    selectedProjectKey !== null ||
+    options.statusFilters !== null ||
+    options.statusSort !== "default";
   const filterIcon = filterCustomized
     ? "line.3.horizontal.decrease.circle.fill"
     : "line.3.horizontal.decrease.circle";
@@ -665,6 +730,10 @@ function ThreadNavigationSidebarPane(
     projects: projectFilterOptions,
     selectedEnvironmentId: options.selectedEnvironmentId,
     selectedProjectKey,
+    statusFilters: options.statusFilters,
+    statusSort: options.statusSort,
+    onStatusFiltersChange: setStatusFilters,
+    onStatusSortChange: setStatusSort,
     onEnvironmentChange: setSelectedEnvironmentId,
     onProjectChange: setSelectedProjectKey,
   });

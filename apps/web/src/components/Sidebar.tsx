@@ -129,6 +129,11 @@ import { startNewThreadFromContext } from "../lib/chatThreadActions";
 import { useBoringSidebarEnabled, useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
+import { applyThreadTriage } from "@t3tools/client-runtime/state/thread-triage";
+import {
+  SidebarTriageControls,
+  useSidebarTriagePreferences,
+} from "./sidebar/SidebarTriageControls";
 import { useNowMinute } from "../hooks/useNowMinute";
 import {
   useEnvironmentIdentities,
@@ -172,6 +177,7 @@ import {
 import {
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
+  resolveThreadLastVisitedAt,
   groupSidebarThreadsByProject,
   sidebarFolderExpansionKeys,
   buildBulkTitleRegenerationContextMenuItem,
@@ -396,6 +402,7 @@ function routeThreadOnly(
 
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
+  readonly triage: ReturnType<typeof useSidebarTriagePreferences>;
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
@@ -446,6 +453,7 @@ function useSidebarThreads(input: {
   );
   // Shared with the old per-project sidebar, so folders keep their open state.
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
+  const localVisits = useUiStateStore((store) => store.threadLastVisitedAtById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
   const [settledTail, setSettledTail] = useState({
     scopeKey: projectScopeKey,
@@ -457,8 +465,16 @@ function useSidebarThreads(input: {
   const settledVisibleCount =
     settledTail.scopeKey === projectScopeKey ? settledTail.count : SETTLED_TAIL_INITIAL_COUNT;
 
-  const partition = partitionSidebarThreads({
-    threads,
+  const originalPartition = partitionSidebarThreads({
+    threads: threads.map((thread) =>
+      thread.lastVisitedAt === undefined
+        ? {
+            ...thread,
+            lastVisitedAt:
+              resolveThreadLastVisitedAt(undefined, localVisits[threadShellKey(thread)]) ?? null,
+          }
+        : thread,
+    ),
     scopedProjectKeys,
     delegatedUnderParent,
     serverConfigs,
@@ -468,18 +484,47 @@ function useSidebarThreads(input: {
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
+  // Filter after lifecycle/shelf observation: hiding a row must not change its
+  // return clock or persist a lifecycle transition. Only inbox rows opt into
+  // priority ordering; pinned/manual and the other shelf orders remain intact.
+  const filterOnly = { filters: input.triage.filters, sort: "default" as const };
+  const partition = {
+    ...originalPartition,
+    // A filtered/priority view cannot represent all manual-order neighbours.
+    // Keep their stored order intact until the user returns to the full view.
+    draggableThreadKeys:
+      input.triage.filters !== null || input.triage.sort !== "default"
+        ? new Set<string>()
+        : originalPartition.draggableThreadKeys,
+    activeReorderableThreadKeys:
+      input.triage.filters !== null || input.triage.sort !== "default"
+        ? new Set<string>()
+        : originalPartition.activeReorderableThreadKeys,
+    pinnedThreads: applyThreadTriage(originalPartition.pinnedThreads, filterOnly),
+    activeThreads: applyThreadTriage(originalPartition.activeThreads, input.triage),
+    workingThreads: applyThreadTriage(originalPartition.workingThreads, filterOnly),
+    snoozedThreads: applyThreadTriage(originalPartition.snoozedThreads, filterOnly),
+    settledThreads: applyThreadTriage(originalPartition.settledThreads, filterOnly),
+    visibleThreads: applyThreadTriage(originalPartition.visibleThreads, filterOnly),
+  };
   const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
     partition;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
     expanded: settledShelfExpanded,
-    visibleCount: settledVisibleCount,
+    visibleCount: input.triage.filters === null ? settledVisibleCount : 0,
   });
   const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
+  useOlderSettledShelfGrowth(
+    olderSettledShelf,
+    originalPartition.settledThreads.filter(olderSettledShelf.isListed),
+  );
   const settledCount =
-    settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads);
+    settledThreads.length +
+    (input.triage.filters === null
+      ? olderSettledShelf.unloadedCount(originalPartition.visibleThreads)
+      : 0);
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
     if (
@@ -873,6 +918,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 }
 
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
+  const triage = useSidebarTriagePreferences();
   const {
     projects,
     serverConfigs,
@@ -1274,6 +1320,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     pinnedKeysById,
     activeKeysById,
   } = useSidebarThreads({
+    triage,
     projectScopeKey,
     scopedProjectKeys,
     serverConfigs,
@@ -3066,6 +3113,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   </ComboboxPopup>
                 </Combobox>
               }
+              threadOptions={<SidebarTriageControls {...triage} />}
               onNewProject={openAddProjectCommandPalette}
               onNewThread={handleNewThreadClick}
               newThreadDisabled={projects.length === 0}

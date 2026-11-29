@@ -86,20 +86,6 @@ export function HomeRouteScreen() {
     });
   };
 
-  const {
-    archiveThread,
-    confirmDeleteThread,
-    settleThread,
-    snoozeThread,
-    unsnoozeThread,
-    pinThread,
-    unpinThread,
-    setThreadAutoSettle,
-    moveThread,
-    renameThread,
-    regenerateThreadTitle,
-    unsettleThread,
-  } = useThreadListActions();
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
@@ -124,7 +110,26 @@ export function HomeRouteScreen() {
     options: listOptions,
     setSelectedEnvironmentId,
     setSelectedProjectKey,
+    setStatusFilters,
+    setStatusSort,
   } = useHomeListOptions(availableEnvironmentIds);
+  const {
+    archiveThread,
+    confirmDeleteThread,
+    settleThread,
+    snoozeThread,
+    unsnoozeThread,
+    pinThread,
+    unpinThread,
+    setThreadAutoSettle,
+    moveThread,
+    renameThread,
+    regenerateThreadTitle,
+    unsettleThread,
+  } = useThreadListActions({
+    canReorderThreads: () =>
+      listOptions.statusFilters === null && listOptions.statusSort === "default",
+  });
   const selectedEnvironmentId = listOptions.selectedEnvironmentId;
   // A legacy per-environment scratch key resolves here on every render; the stored
   // value is only rewritten when the user picks a filter.
@@ -220,6 +225,10 @@ export function HomeRouteScreen() {
           projects={projectFilterOptions}
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
+          statusFilters={listOptions.statusFilters}
+          statusSort={listOptions.statusSort}
+          onStatusFiltersChange={setStatusFilters}
+          onStatusSortChange={setStatusSort}
           selectedProjectKey={selectedProjectKey}
           onEnvironmentChange={setSelectedEnvironmentId}
           onProjectChange={setSelectedProjectKey}
@@ -271,6 +280,10 @@ export function HomeRouteScreen() {
           savedConnectionsById={savedConnectionsById}
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
+          statusFilters={listOptions.statusFilters}
+          statusSort={listOptions.statusSort}
+          onStatusFiltersChange={setStatusFilters}
+          onStatusSortChange={setStatusSort}
           selectedProjectKey={selectedProjectKey}
           threads={threads}
         />

@@ -1,3 +1,7 @@
+import {
+  normalizeThreadTriageFilters,
+  normalizeThreadTriageSort,
+} from "@t3tools/client-runtime/state/thread-triage";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -39,8 +43,16 @@ export type PullRequestListControls = typeof PullRequestListControls.Type;
 const ThreadListFilters = Schema.Struct({
   environmentId: Schema.NullOr(EnvironmentId),
   projectKey: Schema.NullOr(Schema.String),
+  statusFilters: Schema.optional(Schema.Unknown),
+  statusSort: Schema.optional(Schema.Unknown),
 });
-export type ThreadListFilters = typeof ThreadListFilters.Type;
+export type ThreadListFilters = Omit<
+  typeof ThreadListFilters.Type,
+  "statusFilters" | "statusSort"
+> & {
+  readonly statusFilters?: ReturnType<typeof normalizeThreadTriageFilters>;
+  readonly statusSort?: ReturnType<typeof normalizeThreadTriageSort>;
+};
 
 const PullRequestListPreferences = Schema.Struct({
   environmentId: Schema.NullOr(Schema.String),
@@ -351,7 +363,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     preferences.threadListWorkingShelfExpanded = parsed.threadListWorkingShelfExpanded;
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
-    preferences.threadListFilters = parsed.threadListFilters;
+    preferences.threadListFilters = {
+      ...parsed.threadListFilters,
+      statusFilters: normalizeThreadTriageFilters(parsed.threadListFilters.statusFilters),
+      statusSort: normalizeThreadTriageSort(parsed.threadListFilters.statusSort),
+    };
   }
   if (isPullRequestListPreferences(parsed.pullRequestListFilters)) {
     preferences.pullRequestListFilters = parsed.pullRequestListFilters;

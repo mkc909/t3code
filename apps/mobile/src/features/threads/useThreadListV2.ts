@@ -33,6 +33,8 @@ type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];
  * the React Compiler cached none of it and every render of the screen re-rendered every row.
  */
 export function useThreadListV2(input: {
+  readonly statusFilters: LayoutInput["statusFilters"];
+  readonly statusSort: LayoutInput["statusSort"];
   readonly threads: LayoutInput["threads"];
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
@@ -87,8 +89,12 @@ export function useThreadListV2(input: {
       }),
     });
   const moveAvailability = new Map([
-    ...sectionAvailability("pinned"),
-    ...(workingShelfEnabled ? [] : sectionAvailability("active")),
+    ...(input.statusFilters != null || input.statusSort === "attention-first"
+      ? []
+      : sectionAvailability("pinned")),
+    ...(workingShelfEnabled || input.statusFilters != null || input.statusSort === "attention-first"
+      ? []
+      : sectionAvailability("active")),
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const scopes = olderSettledScopes(input);
@@ -96,10 +102,13 @@ export function useThreadListV2(input: {
     scopes,
     expanded: input.settledShelfExpanded,
     // A search lists only matches, so the shelf would page forever; loaded pages stay.
-    visibleCount: input.searchQuery.trim().length === 0 ? input.settledLimit : 0,
+    visibleCount:
+      input.searchQuery.trim().length === 0 && input.statusFilters == null ? input.settledLimit : 0,
   });
   const layout = buildThreadListV2Items({
     pendingOrder: input.pendingOrder,
+    statusFilters: input.statusFilters,
+    statusSort: input.statusSort,
     threads: threads.filter((thread) => thread.archivedAt === null),
     environmentId: input.environmentId,
     projectRefs: input.projectRefs,
@@ -118,17 +127,20 @@ export function useThreadListV2(input: {
     settledShelfExpanded: input.settledShelfExpanded,
     selectedThreadKey: input.selectedThreadKey,
     isListedSettled: olderSettledShelf.isListed,
-    unloadedSettledCount: olderSettledShelf.unloadedCount(
-      threads.filter(
-        (thread) =>
-          thread.archivedAt === null &&
-          scopes.some(
-            (scope) =>
-              scope.environmentId === thread.environmentId &&
-              (scope.projectIds === null || scope.projectIds.includes(thread.projectId)),
+    unloadedSettledCount:
+      input.statusFilters != null
+        ? 0
+        : olderSettledShelf.unloadedCount(
+            threads.filter(
+              (thread) =>
+                thread.archivedAt === null &&
+                scopes.some(
+                  (scope) =>
+                    scope.environmentId === thread.environmentId &&
+                    (scope.projectIds === null || scope.projectIds.includes(thread.projectId)),
+                ),
+            ),
           ),
-      ),
-    ),
   });
   useOlderSettledShelfGrowth(olderSettledShelf, layout.listedSettledThreads);
   const contentOnlyThreadKeys = useKeySet([...layout.contentOnlyThreadKeys].sort().join("\n"));
@@ -137,7 +149,7 @@ export function useThreadListV2(input: {
       ? null
       : new Set(input.projectRefs.map((ref) => scopedProjectKey(ref.environmentId, ref.projectId)));
   const searchQuery = input.searchQuery.trim().toLocaleLowerCase();
-  const pendingTasks = input.pendingTasks.filter(
+  const pendingTasks = (input.statusFilters == null ? input.pendingTasks : []).filter(
     (pendingTask) =>
       (input.environmentId === null || pendingTask.environmentId === input.environmentId) &&
       (scopedProjectKeys === null ||

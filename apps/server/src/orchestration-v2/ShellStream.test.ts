@@ -25,8 +25,10 @@ import {
   omitOlderSettledShells,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemsFromInitialSnapshot,
+  shellStreamItemFromThreadShell,
   shouldPublishShellApplicationEvent,
   skipUnchangedThreadShells,
+  toShellApplicationEvent,
 } from "./ShellStream.ts";
 
 const emptyShellSnapshot = {
@@ -39,7 +41,7 @@ const emptyShellSnapshot = {
 
 describe("subagent shell events", () => {
   const stored = (threadId: string, type: string) =>
-    ({ event: { threadId, type } }) as ApplicationStoredEvent;
+    ({ event: { threadId, type, payload: { type: "dynamic_tool" } } }) as ApplicationStoredEvent;
 
   it("keeps regular threads and subagent state changes while omitting subagent transcript updates", () => {
     const subagents = new Set(["child"]);
@@ -198,7 +200,9 @@ describe("omitIdleSubagentShells", () => {
     expect(omitted.threads.map((thread) => thread.id)).toEqual(["root"]);
     expect(
       shouldPublishShellApplicationEvent(
-        { event: { threadId: "idle", type: "turn-item.updated" } } as ApplicationStoredEvent,
+        {
+          event: { threadId: "idle", type: "turn-item.updated", payload: { type: "dynamic_tool" } },
+        } as ApplicationStoredEvent,
         omitted.subagentThreadIds,
       ),
     ).toBe(false);
@@ -660,5 +664,53 @@ describe("skipUnchangedThreadShells", () => {
       ]);
       expect(sent).toEqual([1, 2, 3]);
     }),
+  );
+
+  it.effect("delivers quiet subagent stop transitions to an already connected shell", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = ThreadId.make("child");
+        const subagents = new Set<string>([child]);
+        const input = yield* Queue.unbounded<ApplicationStoredEvent, Cause.Done>();
+        const initial = {
+          kind: "thread.updated" as const,
+          sequence: 1,
+          location: "active" as const,
+          thread: shell(child, { hasUnresponsiveStop: false }),
+        };
+        const tail = Stream.fromQueue(input).pipe(
+          Stream.filter((stored) => shouldPublishShellApplicationEvent(stored, subagents)),
+          Stream.map((stored) => {
+            const compact = toShellApplicationEvent(stored);
+            if ("aggregateKind" in compact) return initial;
+            return shellStreamItemFromThreadShell({
+              stored: compact,
+              shell: shell(child, { hasUnresponsiveStop: stored.sequence === 2 }),
+            });
+          }),
+        );
+        const pull = yield* Stream.toPull(
+          Stream.concat(Stream.make(initial), tail).pipe(skipUnchangedThreadShells),
+        );
+        expect(yield* pull).toEqual([initial]);
+        // No run/node/message event accompanies these two authoritative changes.
+        for (const [sequence, type] of [
+          [2, "run_interrupt_request"],
+          [3, "run_interrupt_result"],
+        ] as const) {
+          yield* Queue.offer(input, {
+            sequence,
+            event: { threadId: child, type: "turn-item.updated", payload: { type } },
+          } as ApplicationStoredEvent);
+        }
+        yield* Queue.end(input);
+        const delivered = yield* Stream.fromPull(Effect.succeed(pull)).pipe(Stream.runCollect);
+        expect(
+          Array.from(delivered, (item) =>
+            item.kind === "thread.updated" ? item.thread.hasUnresponsiveStop : null,
+          ),
+        ).toEqual([true, false]);
+      }),
+    ),
   );
 });

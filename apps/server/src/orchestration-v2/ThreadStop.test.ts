@@ -1622,6 +1622,20 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
         message: "Stopped by user",
       },
     });
+    const assertUnresponsiveShell = (expected: boolean) =>
+      Effect.gen(function* () {
+        const shell = yield* projections.getThreadShell(threadId);
+        const snapshot = (yield* projections.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        );
+        const memory = ProjectionStore.threadShellFromProjection(
+          yield* orchestrator.getThreadProjection(threadId),
+        );
+        for (const value of [shell, snapshot, memory]) {
+          assert.equal(value?.hasUnresponsiveStop, expected);
+        }
+      });
+    yield* assertUnresponsiveShell(false);
     const target = { threadId, providerThreadId, providerTurnId };
     const request = Effect.map(orchestrator.getThreadProjection(threadId), (projection) =>
       projection.turnItems.find((item) => item.type === "run_interrupt_request"),
@@ -1637,6 +1651,9 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
       flagged?.type === "run_interrupt_request" && flagged.unresponsiveAt !== undefined,
     );
     assert.deepEqual((yield* threadState(threadId)).runs, ["running"]);
+    yield* assertUnresponsiveShell(true);
+    yield* send(threadId, "follow-up", "queue_after_active");
+    yield* assertUnresponsiveShell(true);
 
     yield* orchestrator.dispatch({
       ...target,
@@ -1645,10 +1662,8 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
       reason: "Force stopped by user",
     });
     const settled = yield* orchestrator.getThreadProjection(threadId);
-    assert.deepEqual(
-      settled.runs.map((candidate) => candidate.status),
-      ["interrupted"],
-    );
+    yield* assertUnresponsiveShell(false);
+    assert.equal(settled.runs.find((candidate) => candidate.id === run.id)?.status, "interrupted");
     const result = settled.turnItems.find((item) => item.type === "run_interrupt_result");
     assert.equal(
       result?.type === "run_interrupt_result" ? result.message : undefined,

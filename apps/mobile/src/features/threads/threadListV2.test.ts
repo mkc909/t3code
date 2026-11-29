@@ -189,6 +189,21 @@ describe("queued messages keep a settled thread active", () => {
   });
 });
 
+describe("status filtering", () => {
+  it("keeps an empty selection empty even when search matches a pinned thread", () => {
+    const thread = makeThread({ id: ThreadId.make("pinned"), title: "Deploy", pinnedAt: NOW });
+    const layout = buildThreadListV2Items({
+      threads: [thread],
+      environmentId: null,
+      searchQuery: "deploy",
+      now: NOW,
+      statusFilters: [],
+    });
+    expect(layout.items).toEqual([]);
+    expect(layout.settledCount).toBe(0);
+  });
+});
+
 describe("search lists ranked matches", () => {
   const matchKey = (id: string) =>
     threadSearchMatchKey({ environmentId, threadId: ThreadId.make(id) });

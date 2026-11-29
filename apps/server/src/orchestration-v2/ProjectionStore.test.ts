@@ -3192,15 +3192,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         statement.includes("AS latest_run_stop_requested"),
       );
       assert.isDefined(threadQuery);
-      const stopRequestLookups = (yield* sql.unsafe<{ readonly detail: string }>(
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
         `EXPLAIN QUERY PLAN ${threadQuery}`,
-      ))
-        .map((row) => row.detail)
-        .filter((detail) => detail.startsWith("SEARCH stop_request "));
-      assert.lengthOf(stopRequestLookups, 2);
+      )).map((row) => row.detail);
+      const stopRequestLookups = plan.filter((detail) => detail.startsWith("SEARCH stop_request "));
+      // Latest-stop presentation, usage-limit presentation and the unanswered-stop flag.
+      assert.lengthOf(stopRequestLookups, 3);
       for (const lookup of stopRequestLookups) {
         assert.include(lookup, "orchestration_v2_projection_turn_items_stop_request_idx");
       }
+      const stopResults = plan.filter((detail) => detail.startsWith("SEARCH stop_result "));
+      assert.lengthOf(stopResults, 1);
+      assert.match(stopResults[0]!, /USING (?:COVERING )?INDEX /);
     }),
   );
 

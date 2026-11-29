@@ -2,6 +2,8 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import type {
   HomeListFilterMenuEnvironment,
   HomeListFilterMenuProject,
+  StatusFilters,
+  StatusSort,
 } from "./home-list-filter-menu";
 
 export type HomeHeaderEnvironment = HomeListFilterMenuEnvironment;
@@ -9,6 +11,10 @@ export type HomeHeaderEnvironment = HomeListFilterMenuEnvironment;
 export interface HomeHeaderProps {
   readonly environments: ReadonlyArray<HomeHeaderEnvironment>;
   readonly projects: ReadonlyArray<HomeListFilterMenuProject>;
+  readonly statusFilters: StatusFilters;
+  readonly statusSort: StatusSort;
+  readonly onStatusFiltersChange: (value: StatusFilters) => void;
+  readonly onStatusSortChange: (value: StatusSort) => void;
   readonly searchQuery: string;
   readonly selectedEnvironmentId: EnvironmentId | null;
   readonly selectedProjectKey: string | null;
