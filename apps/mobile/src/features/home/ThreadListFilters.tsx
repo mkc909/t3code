@@ -1,3 +1,4 @@
+import { STATUS_OPTIONS, toggleStatus } from "./home-list-filter-menu";
 import { Pressable, ScrollView } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { ListFilterMenu } from "../workspace/ListFilterMenu";
@@ -10,6 +11,10 @@ export function ThreadListFilters(
     | "projects"
     | "selectedEnvironmentId"
     | "selectedProjectKey"
+    | "statusFilters"
+    | "statusSort"
+    | "onStatusFiltersChange"
+    | "onStatusSortChange"
     | "onEnvironmentChange"
     | "onProjectChange"
   > & {
@@ -85,7 +90,47 @@ export function ThreadListFilters(
           }
         }}
       />
-      {props.selectedEnvironmentId !== null || props.selectedProjectKey !== null ? (
+      <ListFilterMenu
+        label={
+          props.statusFilters === null ? "All statuses" : `Status (${props.statusFilters.length})`
+        }
+        accessibilityLabel="Filter threads by status"
+        active={props.statusFilters !== null}
+        actions={[
+          { id: "all", title: "All statuses", state: props.statusFilters === null ? "on" : "off" },
+          ...STATUS_OPTIONS.map(({ id, title }) => ({
+            id,
+            title,
+            state: props.statusFilters?.includes(id) ? ("on" as const) : ("off" as const),
+          })),
+        ]}
+        onSelect={(id) => {
+          if (id === "all") props.onStatusFiltersChange(null);
+          else {
+            const option = STATUS_OPTIONS.find((item) => item.id === id);
+            if (option) props.onStatusFiltersChange(toggleStatus(props.statusFilters, option.id));
+          }
+        }}
+      />
+      <ListFilterMenu
+        label={props.statusSort === "default" ? "Default order" : "Attention first"}
+        accessibilityLabel="Sort threads"
+        active={props.statusSort !== "default"}
+        actions={[
+          { id: "default", title: "Default", state: props.statusSort === "default" ? "on" : "off" },
+          {
+            id: "attention-first",
+            title: "Attention first",
+            state: props.statusSort === "attention-first" ? "on" : "off",
+          },
+        ]}
+        onSelect={(id) => {
+          if (id === "default" || id === "attention-first") props.onStatusSortChange(id);
+        }}
+      />
+      {props.selectedEnvironmentId !== null ||
+      props.selectedProjectKey !== null ||
+      props.statusFilters !== null ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Reset thread filters"
@@ -93,6 +138,7 @@ export function ThreadListFilters(
           onPress={() => {
             props.onEnvironmentChange(null);
             props.onProjectChange(null);
+            props.onStatusFiltersChange(null);
           }}
         >
           <SymbolView name="xmark.circle.fill" size={18} tintColorClassName="accent-icon-muted" />

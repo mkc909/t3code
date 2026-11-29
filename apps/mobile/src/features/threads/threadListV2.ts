@@ -1,4 +1,10 @@
 import {
+  applyThreadTriage,
+  matchesThreadTriage,
+  normalizeThreadTriageFilters,
+  normalizeThreadTriageSort,
+} from "@t3tools/client-runtime/state/thread-triage";
+import {
   canSnooze,
   effectiveSnoozed,
   hasQueuedTurnStart,
@@ -592,6 +598,8 @@ function sortSettledThreadsReusingLast(
 }
 
 export function buildThreadListV2Items(input: {
+  readonly statusFilters?: ReturnType<typeof normalizeThreadTriageFilters>;
+  readonly statusSort?: ReturnType<typeof normalizeThreadTriageSort>;
   readonly pendingOrder?: PendingThreadOrder | null;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly environmentId: EnvironmentId | null;
@@ -647,6 +655,7 @@ export function buildThreadListV2Items(input: {
   const listedThreads = input.threads.filter(
     (thread) =>
       thread.archivedAt === null &&
+      matchesThreadTriage(thread, input.statusFilters ?? null) &&
       thread.lineage.relationshipToParent !== "subagent" &&
       (input.environmentId === null || thread.environmentId === input.environmentId) &&
       (projectKeys === null || projectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
@@ -741,9 +750,12 @@ export function buildThreadListV2Items(input: {
     };
   }
 
-  const orderedActive = workingShelfEnabled
-    ? sortInboxThreadsByReturn(active, input.inboxReturnAt)
-    : applyPendingThreadOrder(sortThreadsForListV2(active), "active", pending);
+  const orderedActive = applyThreadTriage(
+    workingShelfEnabled
+      ? sortInboxThreadsByReturn(active, input.inboxReturnAt)
+      : applyPendingThreadOrder(sortThreadsForListV2(active), "active", pending),
+    { filters: null, sort: input.statusSort ?? "default" },
+  );
   const orderedWorking = sortWorkingThreadsBySend(working);
   const orderedSnoozed = [...snoozed].sort(
     (left, right) =>

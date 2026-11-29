@@ -514,6 +514,10 @@
     "./provider-clients": {
       "types": "./src/providerClients.ts",
       "default": "./src/providerClients.ts"
+    },
+    "./state/thread-triage": {
+      "types": "./src/state/threadTriage.ts",
+      "default": "./src/state/threadTriage.ts"
     }
   },
   "scripts": {

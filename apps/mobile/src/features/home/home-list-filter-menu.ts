@@ -1,4 +1,23 @@
+import {
+  THREAD_TRIAGE_FILTER_OPTIONS,
+  normalizeThreadTriageFilters,
+  normalizeThreadTriageSort,
+} from "@t3tools/client-runtime/state/thread-triage";
 import type { EnvironmentId } from "@t3tools/contracts";
+
+export type StatusFilters = ReturnType<typeof normalizeThreadTriageFilters>;
+export type StatusSort = ReturnType<typeof normalizeThreadTriageSort>;
+export const STATUS_OPTIONS = THREAD_TRIAGE_FILTER_OPTIONS.map(({ value, label }) => ({
+  id: value,
+  title: label,
+}));
+export function toggleStatus(
+  filters: StatusFilters,
+  id: (typeof STATUS_OPTIONS)[number]["id"],
+): StatusFilters {
+  const selected = filters ?? [];
+  return selected.includes(id) ? selected.filter((value) => value !== id) : [...selected, id];
+}
 
 export interface HomeListFilterMenuEnvironment {
   readonly environmentId: EnvironmentId;
@@ -36,6 +55,10 @@ export function buildHomeListFilterMenu(props: {
   readonly selectedProjectKey: string | null;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
+  readonly statusFilters: StatusFilters;
+  readonly statusSort: StatusSort;
+  readonly onStatusFiltersChange: (value: StatusFilters) => void;
+  readonly onStatusSortChange: (value: StatusSort) => void;
 }): HomeListFilterMenu {
   const items: Array<HomeListFilterMenuAction | HomeListFilterMenuSubmenu> = [];
 
@@ -84,6 +107,42 @@ export function buildHomeListFilterMenu(props: {
     });
   }
 
+  items.push({
+    type: "submenu",
+    title: "Status",
+    items: [
+      {
+        type: "action",
+        title: "All statuses",
+        state: props.statusFilters === null ? "on" : "off",
+        onPress: () => props.onStatusFiltersChange(null),
+      },
+      ...STATUS_OPTIONS.map(({ id, title }) => ({
+        type: "action" as const,
+        title,
+        state: props.statusFilters?.includes(id) ? ("on" as const) : ("off" as const),
+        onPress: () => props.onStatusFiltersChange(toggleStatus(props.statusFilters, id)),
+      })),
+    ],
+  });
+  items.push({
+    type: "submenu",
+    title: "Thread order",
+    items: [
+      {
+        type: "action",
+        title: "Default",
+        state: props.statusSort === "default" ? "on" : "off",
+        onPress: () => props.onStatusSortChange("default"),
+      },
+      {
+        type: "action",
+        title: "Attention first",
+        state: props.statusSort === "attention-first" ? "on" : "off",
+        onPress: () => props.onStatusSortChange("attention-first"),
+      },
+    ],
+  });
   return {
     title: "Thread list options",
     items,

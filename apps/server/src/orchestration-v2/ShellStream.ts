@@ -417,6 +417,14 @@ export function shouldPublishShellApplicationEvent(
     // Replay and the live tail overlap; keep known IDs so late events stay filtered.
     return true;
   }
+  // Stop requests can become unresponsive without a run status transition.
+  // Their request/result items change shell attention even for quiet subagents.
+  if (
+    event.type === "turn-item.updated" &&
+    (event.payload.type === "run_interrupt_request" ||
+      event.payload.type === "run_interrupt_result")
+  )
+    return true;
   return !(
     subagentThreadIds.has(event.threadId) &&
     (event.type === "node.updated" ||

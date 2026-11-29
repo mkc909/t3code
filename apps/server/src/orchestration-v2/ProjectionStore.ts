@@ -959,6 +959,7 @@ type ShellThreadRow = {
   readonly latest_run_started_at: string | null;
   readonly latest_run_completed_at: string | null;
   readonly latest_run_stop_requested: number;
+  readonly has_unresponsive_stop: number;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
@@ -1438,6 +1439,12 @@ export function threadShellFromProjection(
     runs
       .filter(isInterruptibleRunForShell)
       .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
+  const stopTarget =
+    activeRun ??
+    runs
+      .filter((run) => run.status !== "queued")
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
+    null;
   const activityRun =
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
@@ -1518,6 +1525,17 @@ export function threadShellFromProjection(
       latestRun != null &&
       projection.turnItems.some(
         (item) => item.runId === latestRun.id && item.type === "run_interrupt_request",
+      ),
+    hasUnresponsiveStop:
+      stopTarget !== null &&
+      projection.turnItems.some(
+        (item) =>
+          item.runId === stopTarget.id &&
+          item.type === "run_interrupt_request" &&
+          item.unresponsiveAt !== undefined,
+      ) &&
+      !projection.turnItems.some(
+        (item) => item.runId === stopTarget.id && item.type === "run_interrupt_result",
       ),
     activeRunId: activeRun?.id ?? null,
     blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
@@ -1636,6 +1654,7 @@ type ShellThreadState = {
   readonly latestRunStartedAt: DateTime.Utc | null;
   readonly latestRunCompletedAt: DateTime.Utc | null;
   readonly latestRunStopRequested: boolean;
+  readonly hasUnresponsiveStop: boolean;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
@@ -1797,6 +1816,7 @@ function shellFromState(input: {
     latestRunStartedAt: input.state.latestRunStartedAt,
     latestRunCompletedAt: input.state.latestRunCompletedAt,
     latestRunStopRequested: input.state.latestRunStopRequested,
+    hasUnresponsiveStop: input.state.hasUnresponsiveStop,
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
@@ -5869,6 +5889,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = presented.run_id
                   AND stop_request.type = 'run_interrupt_request'
               ) AS latest_run_stop_requested,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items stop_request
+                WHERE stop_request.thread_id = t.thread_id
+                  AND stop_request.run_id = COALESCE(active.run_id, (
+                    SELECT r.run_id FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id AND r.status != 'queued'
+                      AND NOT ${isSilentShellRun("r")}
+                    ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1
+                  ))
+                  AND stop_request.type = 'run_interrupt_request'
+                  AND json_extract(stop_request.payload_json, '$.unresponsiveAt') IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_turn_items stop_result
+                    WHERE stop_result.thread_id = t.thread_id
+                      AND stop_result.run_id = stop_request.run_id
+                      AND stop_result.type = 'run_interrupt_result'
+                  )
+              ) AS has_unresponsive_stop,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               (
@@ -6528,6 +6566,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunStartedAt,
           latestRunCompletedAt,
           latestRunStopRequested,
+          hasUnresponsiveStop: row.has_unresponsive_stop === 1,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

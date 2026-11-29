@@ -1,3 +1,4 @@
+import { STATUS_OPTIONS, toggleStatus } from "./home-list-filter-menu";
 import type { MenuAction } from "@react-native-menu/menu";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { ThreadListToolbar } from "./ThreadListToolbar";
@@ -11,8 +12,43 @@ function checkedMenuState(checked: boolean) {
 
 export function HomeHeader(props: HomeHeaderProps) {
   const hasCustomListOptions =
-    props.selectedEnvironmentId !== null || props.selectedProjectKey !== null;
+    props.selectedEnvironmentId !== null ||
+    props.selectedProjectKey !== null ||
+    props.statusFilters !== null ||
+    props.statusSort !== "default";
   const menuActions: MenuAction[] = [
+    {
+      id: "status",
+      title: "Status",
+      subactions: [
+        {
+          id: "status:all",
+          title: "All statuses",
+          state: checkedMenuState(props.statusFilters === null),
+        },
+        ...STATUS_OPTIONS.map(({ id, title }) => ({
+          id: `status:${id}`,
+          title,
+          state: checkedMenuState(props.statusFilters?.includes(id) === true),
+        })),
+      ],
+    },
+    {
+      id: "sort",
+      title: "Thread order",
+      subactions: [
+        {
+          id: "sort:default",
+          title: "Default",
+          state: checkedMenuState(props.statusSort === "default"),
+        },
+        {
+          id: "sort:attention-first",
+          title: "Attention first",
+          state: checkedMenuState(props.statusSort === "attention-first"),
+        },
+      ],
+    },
     {
       id: "environment",
       title: "Environment",
@@ -52,6 +88,19 @@ export function HomeHeader(props: HomeHeaderProps) {
   ];
   const handleMenuAction = (event: { nativeEvent: { event: string } }) => {
     const id = event.nativeEvent.event;
+    if (id === "status:all") {
+      props.onStatusFiltersChange(null);
+      return;
+    }
+    if (id.startsWith("status:")) {
+      const option = STATUS_OPTIONS.find((item) => `status:${item.id}` === id);
+      if (option) props.onStatusFiltersChange(toggleStatus(props.statusFilters, option.id));
+      return;
+    }
+    if (id === "sort:default" || id === "sort:attention-first") {
+      props.onStatusSortChange(id.slice(5) as "default" | "attention-first");
+      return;
+    }
     if (id === "environment:all") {
       props.onEnvironmentChange(null);
       return;
