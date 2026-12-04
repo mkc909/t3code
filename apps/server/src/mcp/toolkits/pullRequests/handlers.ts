@@ -252,7 +252,7 @@ export function listThreadPullRequests(
 
 function projectForPullRequest(
   projects: ReadonlyArray<OrchestrationProjectShell>,
-  target: { readonly host: string; readonly repository: string },
+  target: { readonly host?: string | undefined; readonly repository: string },
   preferred: OrchestrationProjectShell | undefined,
 ): OrchestrationProjectShell | undefined {
   // Match the guide service's host-level repository key, including Azure DevOps org/project/_git/repo.
@@ -395,6 +395,15 @@ const make = Effect.gen(function* () {
     pullRequests
       .addressedProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new Failure({ cause })));
+
+  const requireRepositoryProject = Effect.fn("PullRequestsToolkit.requireRepositoryProject")(
+    function* (repository: string) {
+      const known = yield* projects.listShells().pipe(Effect.mapError(forgeFailure));
+      const project = projectForPullRequest(known, { repository }, undefined);
+      if (project === undefined) return yield* new PullRequestProjectNotFoundError({ repository });
+      return project;
+    },
+  );
 
   const dispatchFailure =
     (Failure: typeof PullRequestLinkFailedError | typeof PullRequestUnlinkFailedError) =>
@@ -602,7 +611,20 @@ const make = Effect.gen(function* () {
 
   /** The thread's checkout, its project, and the PR the input names (default: the branch's). */
   const locate = Effect.fn("PullRequestsToolkit.locate")(function* (input: ThreadPullRequestInput) {
-    const thread = yield* requireThread(PullRequestForgeError, undefined);
+    const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
+    const threadId = input.threadId ?? scope.thread?.threadId;
+    if (threadId === undefined && input.repository !== undefined && input.number !== undefined) {
+      const project = yield* requireRepositoryProject(input.repository);
+      const target = yield* resolveTarget(input, project);
+      const ref: PullRequestRef = {
+        projectId: project.id,
+        host: target.host,
+        repository: target.repository,
+        number: target.number,
+      };
+      return { thread: undefined, target, ref };
+    }
+    const thread = yield* requireThread(PullRequestForgeError, threadId);
     const project = yield* projectOf(thread, PullRequestForgeError);
     if (project === undefined) {
       return yield* new PullRequestProjectNotFoundError({ repository: input.repository ?? "" });
@@ -641,7 +663,7 @@ const make = Effect.gen(function* () {
       const summary = yield* pullRequests.summary(ref).pipe(Effect.mapError(forgeFailure));
       if (summary.headBranch !== thread.branch) return yield* new PullRequestBranchHasNoneError();
     }
-    return { thread, project, target, ref };
+    return { thread, target, ref };
   });
 
   const identityOf = (target: ResolvedTarget) => ({
@@ -1095,10 +1117,14 @@ const make = Effect.gen(function* () {
     ),
     pull_request_list: McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const thread = yield* requireThread(PullRequestForgeError, undefined);
+        yield* McpInvocationContext.requireMcpCapability("pull-requests");
+        const projectId =
+          input.repository !== undefined
+            ? (yield* requireRepositoryProject(input.repository)).id
+            : (yield* requireThread(PullRequestForgeError, input.threadId)).projectId;
         const listed = yield* pullRequests
           .list({
-            projectId: thread.projectId,
+            projectId,
             state: input.state ?? "open",
             involvement: input.involvement ?? "all",
             limit: input.limit ?? 30,
@@ -1136,7 +1162,8 @@ const make = Effect.gen(function* () {
     ),
     pull_request_create: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
-        const thread = yield* requireThread(PullRequestForgeError, undefined);
+        const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
+        const thread = yield* requireThread(PullRequestForgeError, input.threadId);
         const project = yield* projectOf(thread, PullRequestForgeError);
         if (project === undefined) {
           return yield* new PullRequestProjectNotFoundError({ repository: "" });
@@ -1166,8 +1193,9 @@ const make = Effect.gen(function* () {
         // The repository's push hooks are its owner's code. Below Full access the agent's own
         // commands wait for a person, so these do too: by the rule a worktree's commands follow.
         const fullAccess =
+          scope.thread?.threadId === thread.id &&
           TaskFolders.projectCommandsForAgent(thread.linkOrigin, thread, maxRuntimeMode) ===
-          "permitted";
+            "permitted";
         let hooksSkipped = false;
         const createOnceApproved = Effect.gen(function* () {
           // A client asked by the last call's answer is back with the reply. It is read before
@@ -1410,6 +1438,7 @@ const make = Effect.gen(function* () {
         // Like a push, a rerun makes a watch's finished checks stale, so the thread keeps working
         // until a read sees them run. The rerun already happened, so a failed reopen only logs.
         if (
+          thread !== undefined &&
           checks.some((check) => check.rerun) &&
           threadPullRequestsOf(thread).some((link) => link.watch?.checksPending !== undefined)
         ) {

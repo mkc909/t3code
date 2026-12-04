@@ -3954,6 +3954,183 @@ it.effect("starts a goal that names no model on the thread's model ahead of a qu
   }),
 );
 
+it.effect.each(["restart", "fresh context", "settle"] as const)(
+  "settles after clearing an unanswered approval with %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const name = `settle-approval-${mode.replaceAll(" ", "-")}`;
+      const { events, layer, started, startFirstTurn } = yield* nextTurnSelectionHarness(
+        name,
+        true,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const management = yield* ThreadManagementService.ThreadManagementService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = yield* startFirstTurn;
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const turn = before.providerTurns[0]!;
+        const run = before.runs[0]!;
+        const now = yield* DateTime.now;
+        const requestId = RuntimeRequestId.make("request:unanswered");
+        const itemId = TurnItemId.make("item:unanswered");
+        const base = { threadId, runId: run.id, nodeId: turn.nodeId, occurredAt: now };
+        yield* sink.write({
+          events: [
+            {
+              ...base,
+              id: EventId.make("event:approval"),
+              type: "runtime-request.updated",
+              payload: {
+                id: requestId,
+                nodeId: run.rootNodeId!,
+                providerTurnId: turn.id,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "not_resumable", reason: "Test approval" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+            {
+              ...base,
+              id: EventId.make("event:approval-card"),
+              type: "turn-item.updated",
+              payload: {
+                id: itemId,
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: turn.providerThreadId,
+                providerTurnId: turn.id,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                type: "approval_request",
+                status: "waiting",
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                requestKind: "command",
+                requestId,
+                prompt: "Approve the test command",
+              },
+            },
+          ],
+        });
+        const awaitNextRunning = orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "provider-turn.updated" &&
+              event.payload.status === "running" &&
+              event.payload.id !== turn.id,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        if (mode === "restart") {
+          const nextRunning = yield* awaitNextRunning;
+          yield* management.sendToThread({
+            projectId: ProjectId.make(`project:${name}`),
+            threadId,
+            commandId: CommandId.make("restart"),
+            messageId: MessageId.make("message:restart"),
+            text: "start again",
+            attachments: [],
+            mode: "restart",
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(nextRunning);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).runtimeRequests[0]?.status,
+            "cancelled",
+          );
+        }
+        const finish = Effect.fnUntraced(function* () {
+          const latest = started.at(-1)!;
+          const running = (yield* orchestrator.getThreadProjection(threadId)).providerTurns.find(
+            (candidate) => candidate.runAttemptId === latest.attemptId,
+          )!;
+          const completed = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) => event.type === "run.updated" && event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          yield* Queue.offer(events, {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...running, status: "completed", completedAt: now },
+          });
+          yield* Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: running.providerThreadId,
+            providerTurnId: running.id,
+            runOrdinal: latest.runOrdinal,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* Fiber.join(completed);
+          yield* worker.drain();
+        });
+        yield* finish();
+        if (mode === "fresh context") {
+          const nextRunning = yield* awaitNextRunning;
+          yield* management.sendToThread({
+            projectId: ProjectId.make(`project:${name}`),
+            threadId,
+            commandId: CommandId.make("fresh"),
+            messageId: MessageId.make("message:fresh"),
+            text: "new conversation",
+            attachments: [],
+            mode: "auto",
+            freshContext: true,
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          yield* Fiber.join(nextRunning);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).runtimeRequests[0]?.status,
+            "cancelled",
+          );
+          yield* finish();
+        }
+        yield* management.settleThread({
+          threadId,
+          commandId: CommandId.make("settle"),
+          byOwnAgent: false,
+        });
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.thread.settledOverride, "settled");
+        assert.equal(after.runtimeRequests[0]?.status, "cancelled");
+        assert.equal(after.turnItems.find((item) => item.id === itemId)?.status, "cancelled");
+      }).pipe(
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        ),
+      );
+    }),
+);
+
 it.effect("restarts by stopping the running turn when the provider cannot interrupt-restart", () =>
   Effect.gen(function* () {
     const { started, steered, layer, startFirstTurn, send, read } = yield* goalHarness(

@@ -34,6 +34,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as PendingSettleScripts from "../project/PendingSettleScripts.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -359,6 +360,7 @@ export const make = Effect.gen(function* () {
   });
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+  const layerScope = yield* Effect.scope;
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
@@ -831,17 +833,31 @@ export const make = Effect.gen(function* () {
         );
         if (parent?.worktreePath === worktreePath) return;
       }
-      const run = yield* projectScripts.runForThread({
-        threadId,
-        projectId: thread.projectId,
-        worktreePath,
-        trigger: "settle",
-        observeCompletion: {},
-      });
-      settleActionRunAt.set(threadId, settledAtMs);
-      if (run.status === "started" && run.completion) {
-        yield* run.completion.pipe(Effect.forkDetach);
-      }
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const release = PendingSettleScripts.hold(worktreePath);
+          const run = yield* restore(
+            projectScripts.runForThread({
+              threadId,
+              projectId: thread.projectId,
+              worktreePath,
+              trigger: "settle",
+              observeCompletion: {},
+            }),
+          ).pipe(
+            Effect.onExit((exit) => (exit._tag === "Failure" ? Effect.sync(release) : Effect.void)),
+          );
+          settleActionRunAt.set(threadId, settledAtMs);
+          if (run.status === "started" && run.completion) {
+            yield* restore(run.completion).pipe(
+              Effect.ensuring(Effect.sync(release)),
+              Effect.forkIn(layerScope, { startImmediately: true }),
+            );
+          } else {
+            release();
+          }
+        }),
+      );
     },
     (effect, threadId) =>
       effect.pipe(
