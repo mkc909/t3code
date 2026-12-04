@@ -77,6 +77,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
   RunId,
+  type RuntimeRequestId,
   RuntimeMode,
   ThreadLinkedPullRequest,
   ThreadId,
@@ -1837,6 +1838,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return withId;
       });
 
+  const staleRuntimeRequests = Effect.fn("Orchestrator.staleRuntimeRequests")(function* (
+    threadId: ThreadId,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "runtimeRequests">,
+    now: DateTime.Utc,
+    supersededRunId?: RunId,
+  ) {
+    const staleRunIds = new Set(
+      projection.runs
+        .filter((run) => !isActiveRun(run) && run.status !== "queued")
+        .map((run) => run.id),
+    );
+    if (supersededRunId !== undefined) staleRunIds.add(supersededRunId);
+    const cancelled = new Set<RuntimeRequestId>();
+    const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+    if (staleRunIds.size === 0) return { cancelled, events };
+    for (const pending of projection.runtimeRequests) {
+      if (pending.status !== "pending") continue;
+      const { request, node, item } = yield* projectionStore.getRuntimeResponseContext(
+        threadId,
+        pending.id,
+      );
+      const runId = item?.runId ?? node?.runId;
+      if (request?.status !== "pending" || runId == null || !staleRunIds.has(runId)) continue;
+      cancelled.add(request.id);
+      const base = { threadId, runId, occurredAt: now };
+      events.push({
+        ...base,
+        nodeId: request.nodeId,
+        type: "runtime-request.updated",
+        payload: {
+          ...request,
+          status: "cancelled",
+          resolvedAt: now,
+          responseCapability: { type: "not_resumable", reason: "The requesting turn ended." },
+        },
+      });
+      if (node?.runtimeRequestId === request.id) {
+        events.push({
+          ...base,
+          nodeId: node.id,
+          type: "node.updated",
+          payload: { ...node, status: "cancelled", completedAt: now },
+        });
+      }
+      if (item !== undefined) {
+        events.push({
+          ...base,
+          nodeId: item.nodeId ?? request.nodeId,
+          type: "turn-item.updated",
+          payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+        });
+      }
+    }
+    return { cancelled, events };
+  });
+
   // Detaching kills background work running inside the provider process.
   // Probe even with an empty roster: Claude's native subagents never reach
   // pendingBackgroundTasks. Sessions shared across threads probe per thread.
@@ -3299,8 +3356,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const detachReason = freshContext
         ? FRESH_CONTEXT_DETACH_REASON
         : "Provider or model selection changed.";
+      const stale = freshContext
+        ? (yield* staleRuntimeRequests(threadId, projection, now)).events
+        : [];
       yield* writeSystemEvents(
         [
+          ...stale,
           ...(selectionChanged
             ? [
                 {
@@ -4783,8 +4844,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessageExists = projection.runs.some(
         (run) => run.status === "queued" && !automaticQueuedRuns.includes(run),
       );
+      const stale = yield* staleRuntimeRequests(
+        command.threadId,
+        projection,
+        yield* DateTime.now,
+      ).pipe(mapDispatchError(command));
       const pendingRequests = projection.runtimeRequests.filter(
-        (request) => request.status === "pending",
+        (request) => request.status === "pending" && !stale.cancelled.has(request.id),
       );
       const blockingRequestExists = pendingRequests.some(
         (request) => request.kind !== "user_input" || request.responseCapability.type !== "message",
@@ -4821,6 +4887,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
 
+      for (const event of stale.events) yield* emit(events, command)(event);
       for (const request of pendingRequests) {
         yield* dispatchRuntimeRequestRespond(
           {
@@ -6525,6 +6592,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | "providerTurns"
       | "subagents"
       | "attempts"
+      | "runtimeRequests"
       | "nodes"
       | "thread"
       | "turnItems"
@@ -6846,6 +6914,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ]);
       return;
     }
+
+    const stale = yield* staleRuntimeRequests(
+      input.command.threadId,
+      input.projection,
+      now,
+      targetRun.id,
+    ).pipe(mapDispatchError(input.command));
+    for (const event of stale.events) yield* emitEvent(event);
 
     const currentAttempt = input.projection.attempts.find(
       (candidate) => candidate.id === targetRun.activeAttemptId,
@@ -8558,6 +8634,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (queuedRunStop !== undefined) {
+        if (
+          command.deliveryIntent === "restart" ||
+          command.dispatchMode.type === "restart_active"
+        ) {
+          const stale = yield* staleRuntimeRequests(
+            command.threadId,
+            projection,
+            now,
+            queuedRunStop.runId,
+          ).pipe(mapDispatchError(command));
+          for (const event of stale.events) yield* emit(events, command)(event);
+        }
         return yield* stopRunForQueuedCommand({
           command,
           events,
@@ -8591,6 +8679,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
+    if (
+      (freshContext || command.deliveryIntent === "restart") &&
+      projection.runtimeRequests.some((request) => request.status === "pending")
+    ) {
+      const { runs } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs"])
+        .pipe(mapDispatchError(command));
+      const stale = yield* staleRuntimeRequests(
+        command.threadId,
+        { ...projection, runs },
+        now,
+      ).pipe(mapDispatchError(command));
+      for (const event of stale.events) yield* emit(events, command)(event);
+    }
     if (
       !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
       projection.thread.providerInstanceId !== modelSelection.instanceId

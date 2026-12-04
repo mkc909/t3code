@@ -57,6 +57,7 @@ import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import * as PendingSettleScripts from "./project/PendingSettleScripts.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -1355,6 +1356,9 @@ const make = Effect.gen(function* () {
       );
     });
     const hasTerminal = Effect.fnUntraced(function* (worktreePaths: ReadonlyArray<string>) {
+      for (const pendingPath of PendingSettleScripts.worktreePaths()) {
+        if (yield* occupies(worktreePaths, pendingPath)) return true;
+      }
       for (const terminal of [...liveTerminals.values()].flatMap((entries) => [
         ...entries.values(),
       ])) {

@@ -499,6 +499,7 @@ const ReadPullRequestGuideTool = Tool.make("read_pull_request_guide", {
 
 export const ThreadPullRequestInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  threadId: Schema.optional(ThreadId.annotate({ description: "Thread. Default: this thread." })),
   number: Schema.optional(PositiveInt.annotate({ description: "Default: the branch's PR." })),
   repository: Schema.optional(TrimmedNonEmptyString),
 });
@@ -661,6 +662,8 @@ const ListPullRequestsTool = Tool.make("pull_request_list", {
   description: "List PRs in this thread's repository, recently updated first.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadPullRequestInput.fields.threadId,
+    repository: ThreadPullRequestInput.fields.repository,
     state: Schema.optional(PullRequestListState.annotate({ description: "Default: open." })),
     involvement: Schema.optional(PullRequestInvolvement),
     query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
@@ -682,6 +685,7 @@ const CreatePullRequestTool = Tool.make("pull_request_create", {
   description: "Push this thread's branch, then open its PR and link it, or return its open PR.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadPullRequestInput.fields.threadId,
     title: TrimmedNonEmptyString,
     body: Schema.String,
     base: Schema.optional(TrimmedNonEmptyString),

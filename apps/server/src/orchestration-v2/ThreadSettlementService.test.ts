@@ -1,5 +1,6 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -43,6 +44,7 @@ import { TestClock } from "effect/testing";
 import * as GitManager from "../git/GitManager.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as PendingSettleScripts from "../project/PendingSettleScripts.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -591,6 +593,9 @@ interface HarnessOptions {
   readonly onScriptRun?: (
     input: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput,
   ) => Effect.Effect<void>;
+  readonly scriptResult?: Effect.Success<
+    ReturnType<ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"]>
+  >;
   readonly onCloseIdle?: () => Effect.Effect<void>;
   readonly hasActiveSubprocess?: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
@@ -748,7 +753,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       runForThread: (input) =>
         Queue.offer(scriptRuns, input).pipe(
           Effect.andThen(options.onScriptRun?.(input) ?? Effect.void),
-          Effect.as({ status: "no-script" } as const),
+          Effect.as(options.scriptResult ?? { status: "no-script" }),
         ),
     }),
     Layer.mock(GitManager.GitManager)({
@@ -2402,6 +2407,47 @@ describe("ThreadSettlementServiceV2 worker", () => {
 });
 
 describe("ThreadSettlementServiceV2 terminals", () => {
+  it.effect("handles a burst of settlements while settle scripts are still running", () =>
+    Effect.gen(function* () {
+      const finish = yield* Deferred.make<never>();
+      const threads = Array.from({ length: 16 }, (_, index) =>
+        appThread(`burst-${index}`, "settled", `/worktrees/burst-${index}`),
+      );
+      const paths = threads.map((thread) => thread.worktreePath!);
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([]),
+        currentThreads: threads,
+        existingWorktreePaths: paths,
+        scriptResult: {
+          status: "started",
+          scriptId: "settle",
+          scriptName: "Settle",
+          scriptCommand: "echo done",
+          terminalId: "settle",
+          cwd: "/worktrees",
+          async: true,
+          completion: Deferred.await(finish),
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const context = yield* Layer.build(fixture.layer);
+        const service = Context.get(context, ThreadSettlementService.ThreadSettlementServiceV2);
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        yield* Effect.forEach(threads, (thread) => fixture.publishEvent(settledEvent(thread)), {
+          concurrency: "unbounded",
+        });
+        const starts = yield* Effect.forEach(threads, () => Queue.take(fixture.scriptRuns));
+        assert.sameMembers(
+          starts.map((start) => start.worktreePath),
+          paths,
+        );
+        assert.includeMembers([...PendingSettleScripts.worktreePaths()], paths);
+      }).pipe(Effect.scoped);
+      for (const path of paths) assert.notInclude(PendingSettleScripts.worktreePaths(), path);
+    }),
+  );
+
   it.effect.each(["re-engaged", "deleted"] as const)(
     "skips settlement actions for a thread %s before the event ran",
     (state) =>

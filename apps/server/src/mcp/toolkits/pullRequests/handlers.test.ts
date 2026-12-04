@@ -147,6 +147,7 @@ function makeLink(
 }
 
 interface HarnessOptions {
+  readonly external?: boolean;
   readonly thread?: PullRequestTestThread | null;
   readonly project?: OrchestrationProjectShell | null;
   readonly reject?: (command: OrchestrationCommand) => string | null;
@@ -239,7 +240,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        ...invocation(capabilities),
+        ...(options.external ? { thread: undefined } : {}),
+      }),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -904,6 +908,32 @@ describe("source control tools", () => {
     reviewThreads: [reviewThread("open-thread", false), reviewThread("done-thread", true)],
     commits: [],
   };
+
+  it.effect("reads and reviews a PR from an MCP client outside a T3 thread", () =>
+    Effect.gen(function* () {
+      const reviews: Array<PullRequestSubmitReviewInput> = [];
+      const harness = yield* makeHarness({
+        external: true,
+        thread: branchThread,
+        pullRequests: {
+          detail: () => Effect.succeed(detail),
+          activity: () => Effect.succeed(activity),
+          submitReview: (input) => Effect.sync(() => void reviews.push(input)),
+        },
+      });
+      const target = { repository: "T3Tools/T3Code", number: 42 };
+      expect(yield* harness.call("pull_request_read", { threadId: THREAD_ID })).toMatchObject({
+        number: 42,
+      });
+      expect(yield* harness.call("pull_request_read", target)).toMatchObject({ number: 42 });
+      yield* harness.call("pull_request_review", {
+        ...target,
+        verdict: "comment",
+        body: "Reviewed from an external MCP client.",
+      });
+      expect(reviews).toMatchObject([{ projectId: PROJECT_ID, number: 42 }]);
+    }),
+  );
 
   it.effect("reads the thread's branch PR compactly, adding only the sections asked", () =>
     Effect.gen(function* () {
