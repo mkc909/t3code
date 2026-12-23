@@ -3080,8 +3080,28 @@ describe("AntigravityAdapterV2 executed model", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("leaves the executed model unknown without transcript evidence", () =>
+    Effect.gen(function* () {
+      const { startTurn, throughTerminal } = yield* openSessionWithRunningCommand(
+        {},
+        undefined,
+        undefined,
+        { initialToolCalls: [] },
+      );
+      yield* startTurn(1, false);
+      const completed = (yield* throughTerminal).findLast(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+      );
+      assert.isTrue(completed?.type === "provider_turn.updated");
+      assert.isUndefined(
+        completed?.type === "provider_turn.updated" && completed.providerTurn.model,
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   // Token analytics read observedModel only from turnTokenUsage.models.
-  it.effect("reports the executed model in the completed provider turn's token usage", () =>
+  it.effect("keeps the latest planner model and records all distinct models for this prompt", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -3098,16 +3118,13 @@ describe("AntigravityAdapterV2 executed model", () => {
       yield* fileSystem.writeFileString(
         path.join(logs, "transcript.jsonl"),
         [
-          { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE" },
-          {
-            step_index: 1,
-            source: "MODEL",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            model: "gemini-test-high",
-            content: "T3 READY",
-          },
+          { type: "PLANNER_RESPONSE", model: "gemini-test-previous-prompt" },
+          { type: "USER_INPUT" },
+          { type: "PLANNER_RESPONSE", model: "gemini-test-high" },
+          { type: "PLANNER_RESPONSE", model: "gemini-test-high" },
+          { type: "PLANNER_RESPONSE", model: "gemini-test-low" },
         ]
+          .map((line, step_index) => ({ step_index, ...line }))
           .map((line) => JSON.stringify(line))
           .join("\n") + "\n",
       );
@@ -3119,15 +3136,25 @@ describe("AntigravityAdapterV2 executed model", () => {
       );
       yield* startTurn(1, false);
       const run = yield* throughTerminal;
+      // A running turn carries no executed model; the requested one never stands in for it.
+      for (const event of run) {
+        if (event.type === "provider_turn.updated" && event.providerTurn.status === "running") {
+          assert.isUndefined(event.providerTurn.model);
+        }
+      }
       const completed = run.findLast(
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+      );
+      assert.equal(
+        completed?.type === "provider_turn.updated" && completed.providerTurn.model,
+        "gemini-test-low",
       );
       const models =
         completed?.type === "provider_turn.updated"
           ? completed.providerTurn.turnTokenUsage?.models
           : undefined;
-      assert.equal(models?.length, 1);
+      assert.deepStrictEqual(models, ["gemini-test-low", "gemini-test-high"]);
     }).pipe(Effect.provide(layerSession)),
   );
 });
