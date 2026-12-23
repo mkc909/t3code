@@ -1,3 +1,4 @@
+import { WindowsUserBwsToken } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,6 +11,7 @@ import { awaitServiceLauncherStop } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { stopOnLauncherLoss } from "../launcherWatch.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
+import { loadWindowsUserBwsToken } from "../process/workstationCredentials.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as AutomaticPort from "./automaticPort.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
@@ -30,8 +32,14 @@ const runServerCommand = Effect.fnUntraced(function* (
   const logLevel = yield* GlobalFlag.LogLevel;
   const selectAutomaticPort = yield* AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer));
   const config = yield* resolveServerConfig(flags, logLevel, { ...options, selectAutomaticPort });
+  const environment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
+  const serve = Effect.promise(() => loadWindowsUserBwsToken(environment, platform)).pipe(
+    Effect.flatMap((token) => runServer.pipe(Effect.provideService(WindowsUserBwsToken, token))),
+    Effect.provideService(ServerConfig.ServerConfig, config),
+  );
   const run = Effect.raceFirst(
-    runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config)),
+    serve,
     awaitServiceLauncherStop().pipe(Effect.andThen(Effect.interrupt)),
   ).pipe(
     // Settings' Reclaim stops the server; repair once the database is closed, before the restart.
