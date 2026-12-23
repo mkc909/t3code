@@ -1505,15 +1505,16 @@ async function readLastTranscriptLine(
 }
 
 /**
- * The model named on the latest `PLANNER_RESPONSE` since the last user prompt in the session's
- * `transcript.jsonl` tail. agy reports the model it ran only there, not over ACP.
+ * The distinct models named on `PLANNER_RESPONSE` steps since the last user prompt in the
+ * session's `transcript.jsonl` tail, latest first. One turn can use several, and agy reports
+ * them only there, not over ACP.
  */
-export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedModel")(
+export const readAntigravityExecutedModels = Effect.fn("readAntigravityExecutedModels")(
   function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
-    if (!NATIVE_ID.test(input.sessionId)) return undefined;
-    const read = async (): Promise<string | undefined> => {
+    if (!NATIVE_ID.test(input.sessionId)) return [];
+    const read = async (): Promise<ReadonlyArray<string>> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
-      if (profileRoot === undefined) return undefined;
+      if (profileRoot === undefined) return [];
       const transcript = await antigravityManagedPath(
         profileRoot,
         [
@@ -1526,26 +1527,27 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
         ],
         "file",
       );
-      if (transcript === undefined) return undefined;
+      if (transcript === undefined) return [];
       const handle = await NodeFSP.open(
         transcript.path,
         NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
       );
       try {
         const stat = await handle.stat();
-        if (!stat.isFile()) return undefined;
+        if (!stat.isFile()) return [];
         const start = Math.max(0, stat.size - TRANSCRIPT_BYTE_CAP);
         const buffer = Buffer.alloc(stat.size - start);
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
         const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+        const models = new Set<string>();
         for (let index = lines.length - 1; index >= 0; index -= 1) {
           const step = Option.getOrUndefined(decodeTranscriptLine(lines[index]!));
           if (step === undefined) continue;
-          if (step.type === "USER_INPUT") return undefined;
+          if (step.type === "USER_INPUT") break;
           const model = step.type === "PLANNER_RESPONSE" ? step.model?.trim() : undefined;
-          if (model) return model;
+          if (model) models.add(model);
         }
-        return undefined;
+        return [...models];
       } finally {
         await handle.close();
       }
@@ -1553,7 +1555,7 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
     return yield* Effect.tryPromise({
       try: read,
       catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-    }).pipe(Effect.orElseSucceed(() => undefined));
+    }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
   },
 );
 

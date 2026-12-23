@@ -34,7 +34,7 @@ import {
   antigravitySubagentLaunches,
   describeAntigravitySubagentLaunches,
   readAntigravityChildrenAtWork,
-  readAntigravityExecutedModel,
+  readAntigravityExecutedModels,
   readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
@@ -349,8 +349,8 @@ export function makeAntigravityAcpAdapterFlavor(
               profileDirectory,
               sessionId,
             }),
-          executedModel: (sessionId: string) =>
-            readAntigravityExecutedModel({ profileDirectory, sessionId }),
+          executedModels: (sessionId: string) =>
+            readAntigravityExecutedModels({ profileDirectory, sessionId }),
         }),
   };
 }
