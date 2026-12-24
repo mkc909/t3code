@@ -1,3 +1,7 @@
+import {
+  WindowsUserBwsToken,
+  withWindowsUserBwsToken,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Channel from "effect/Channel";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -181,6 +185,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
   options: AcpClientTerminalsOptions,
 ): Effect.fn.Return<AcpClientTerminals, never, ChildProcessSpawner.ChildProcessSpawner> {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const windowsUserBwsToken = yield* WindowsUserBwsToken;
   const forceKillAfter = options.forceKillAfter ?? "5 seconds";
   const isWindows = yield* HostProcess.isWindows;
   const resolveExecutable = yield* SpawnExecutableResolution;
@@ -276,7 +281,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
                   shellCommands: options.shellCommands,
                   posixShell,
                   defaultCwd: options.defaultCwd,
-                  environment,
+                  environment: withWindowsUserBwsToken(environment, windowsUserBwsToken),
                   forceKillAfter,
                 }),
               )
