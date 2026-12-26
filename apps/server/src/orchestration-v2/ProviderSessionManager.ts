@@ -239,6 +239,7 @@ interface IdleThreadUnload {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly generation: number;
   readonly fiber: Fiber.Fiber<void, never> | null;
+  readonly pinnedSinceMs: number | null;
 }
 
 type ProviderSessionEventSignal =
@@ -1166,6 +1167,8 @@ export const layerWithOptions = (
             yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
               providerSessionId: input.providerSessionId,
               pinnedForMs: now - pinnedSinceMs,
+              hasPendingWork: true,
+              pinExpired: true,
             });
           }
           // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.
@@ -1531,6 +1534,7 @@ export const layerWithOptions = (
               providerThread: input.providerThread,
               generation: (current?.generation ?? 0) + 1,
               fiber: null,
+              pinnedSinceMs: null,
             }),
           );
           yield* cancelIdleFiber(previous?.fiber ?? null);
@@ -1592,7 +1596,30 @@ export const layerWithOptions = (
                   : yield* entry.runtime
                       .hasPendingBackgroundWorkForThread(pending.providerThread)
                       .pipe(Effect.catchCause(() => Effect.succeed(false)));
-              if (hasPendingWork) return "deferred" as const;
+              if (hasPendingWork) {
+                const now = yield* Clock.currentTimeMillis;
+                const pinnedSinceMs = pending.pinnedSinceMs ?? now;
+                if (now - pinnedSinceMs < maxIdlePinMs) {
+                  yield* updateIdleThreadUnload(input.providerSessionId, input.threadId, (current) =>
+                    current?.generation === input.generation
+                      ? { ...current, pinnedSinceMs }
+                      : current,
+                  );
+                  yield* Effect.logInfo("orchestration-v2.driver-session.idle-thread-unload-deferred", {
+                    providerSessionId: input.providerSessionId,
+                    threadId: input.threadId,
+                    pinnedForMs: now - pinnedSinceMs,
+                  });
+                  return "deferred" as const;
+                }
+                yield* Effect.logWarning("orchestration-v2.driver-session.idle-thread-unload-pin-expired", {
+                  providerSessionId: input.providerSessionId,
+                  threadId: input.threadId,
+                  pinnedForMs: now - pinnedSinceMs,
+                  hasPendingWork: true,
+                  pinExpired: true,
+                });
+              }
               const unloading = yield* Ref.modify(sessions, (current) => {
                 const latest = current.get(key);
                 if (

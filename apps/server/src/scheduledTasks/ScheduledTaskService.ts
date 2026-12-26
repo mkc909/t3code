@@ -744,6 +744,15 @@ export const layer = Layer.effect(
         if (trigger !== "scheduled") {
           return yield* taskError("Schedule task is already running.", { taskId: task.id });
         }
+        yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+          taskId: task.id,
+          threadId: task.threadId,
+          trigger,
+          reason: "already_reserved_active_run",
+          lastRunStatus: task.lastRunStatus,
+          lastRunAt: task.lastRunAt,
+          nextRunAt: task.nextRunAt,
+        });
         return { task, threadId: null };
       }
 
@@ -762,6 +771,15 @@ export const layer = Layer.effect(
           if (trigger !== "scheduled") {
             return yield* taskError("Schedule task not found.", { taskId: task.id });
           }
+          yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+            taskId: task.id,
+            threadId: task.threadId,
+            trigger,
+            reason: "task_deleted_mid_poll",
+            lastRunStatus: task.lastRunStatus,
+            lastRunAt: task.lastRunAt,
+            nextRunAt: task.nextRunAt,
+          });
           return { task, threadId: null };
         }
         if (
@@ -779,6 +797,20 @@ export const layer = Layer.effect(
             Option.isNone(parsedNextRunAt) ||
             DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
         ) {
+          const skipReason = !active.enabled
+            ? "task_disabled"
+            : Option.isNone(parsedNextRunAt)
+              ? "invalid_next_run_at"
+              : "next_run_at_in_future";
+          yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+            taskId: active.id,
+            threadId: active.threadId,
+            trigger,
+            reason: skipReason,
+            lastRunStatus: active.lastRunStatus,
+            lastRunAt: active.lastRunAt,
+            nextRunAt: active.nextRunAt,
+          });
           return { task: active, threadId: null };
         }
         // Reject queued deliveries after pause, same-id recreation or trigger changes.
