@@ -799,9 +799,11 @@ export const layer = Layer.effect(
         ) {
           const skipReason = !active.enabled
             ? "task_disabled"
-            : Option.isNone(parsedNextRunAt)
-              ? "invalid_next_run_at"
-              : "next_run_at_in_future";
+            : active.nextRunAt === null
+              ? "missing_next_run_at"
+              : Option.isNone(parsedNextRunAt)
+                ? "invalid_next_run_at"
+                : "next_run_at_in_future";
           yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
             taskId: active.id,
             threadId: active.threadId,

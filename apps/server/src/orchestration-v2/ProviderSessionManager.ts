@@ -1229,11 +1229,26 @@ export const layerWithOptions = (
           if (latestEntry === undefined || latestEntry.busyTurns.size > 0) {
             return latest;
           }
+          let idleThreadUnloads = latestEntry.idleThreadUnloads;
+          if (options?.providerActivity === true && idleThreadUnloads.size > 0) {
+            const next = new Map(idleThreadUnloads);
+            let changed = false;
+            for (const [threadId, pending] of idleThreadUnloads) {
+              if (pending.pinnedSinceMs !== null) {
+                next.set(threadId, { ...pending, pinnedSinceMs: null });
+                changed = true;
+              }
+            }
+            if (changed) {
+              idleThreadUnloads = next;
+            }
+          }
           const updated = new Map(latest);
           updated.set(key, {
             ...latestEntry,
             idleGeneration: generation,
             idleFiber,
+            idleThreadUnloads,
             ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
           });
           return updated;
@@ -1596,15 +1611,22 @@ export const layerWithOptions = (
                   : yield* entry.runtime
                       .hasPendingBackgroundWorkForThread(pending.providerThread)
                       .pipe(Effect.catchCause(() => Effect.succeed(false)));
+              let pinExpiredForMs: number | null = null;
               if (hasPendingWork) {
                 const now = yield* Clock.currentTimeMillis;
                 const pinnedSinceMs = pending.pinnedSinceMs ?? now;
                 if (now - pinnedSinceMs < maxIdlePinMs) {
-                  yield* updateIdleThreadUnload(input.providerSessionId, input.threadId, (current) =>
-                    current?.generation === input.generation
-                      ? { ...current, pinnedSinceMs }
-                      : current,
+                  const previous = yield* updateIdleThreadUnload(
+                    input.providerSessionId,
+                    input.threadId,
+                    (current) =>
+                      current?.generation === input.generation
+                        ? { ...current, pinnedSinceMs }
+                        : current,
                   );
+                  if (previous?.generation !== input.generation) {
+                    return "skipped" as const;
+                  }
                   yield* Effect.logInfo("orchestration-v2.driver-session.idle-thread-unload-deferred", {
                     providerSessionId: input.providerSessionId,
                     threadId: input.threadId,
@@ -1612,19 +1634,15 @@ export const layerWithOptions = (
                   });
                   return "deferred" as const;
                 }
-                yield* Effect.logWarning("orchestration-v2.driver-session.idle-thread-unload-pin-expired", {
-                  providerSessionId: input.providerSessionId,
-                  threadId: input.threadId,
-                  pinnedForMs: now - pinnedSinceMs,
-                  hasPendingWork: true,
-                  pinExpired: true,
-                });
+                pinExpiredForMs = now - pinnedSinceMs;
               }
               const unloading = yield* Ref.modify(sessions, (current) => {
                 const latest = current.get(key);
                 if (
                   latest?.runtime !== entry.runtime ||
-                  latest.idleThreadUnloads.get(input.threadId)?.generation !== input.generation
+                  latest.idleThreadUnloads.get(input.threadId)?.generation !== input.generation ||
+                  !latest.attachedThreadIds.has(input.threadId) ||
+                  hasBusyTurn(latest, pending.providerThread.id)
                 ) {
                   return [false, current] as const;
                 }
@@ -1643,6 +1661,15 @@ export const layerWithOptions = (
                 return [true, updated] as const;
               });
               if (!unloading) return "skipped" as const;
+              if (pinExpiredForMs !== null) {
+                yield* Effect.logWarning("orchestration-v2.driver-session.idle-thread-unload-pin-expired", {
+                  providerSessionId: input.providerSessionId,
+                  threadId: input.threadId,
+                  pinnedForMs: pinExpiredForMs,
+                  hasPendingWork: true,
+                  pinExpired: true,
+                });
+              }
               yield* unloadThread({ providerThread: pending.providerThread }).pipe(
                 Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
                 Effect.catchCause((cause) =>
