@@ -337,7 +337,9 @@ export const layerBrowserApiCors = Layer.unwrap(
         const withWildcardCors = wildcardCors(httpEffect);
         const withDevCors = devCors ? devCors(httpEffect) : undefined;
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
-          if (request.url.split("?", 1)[0] === MCP_HTTP_PATH) return httpEffect;
+          const path = request.url.split("?", 1)[0];
+          if (path === MCP_HTTP_PATH || path === "/v1/models" || path === "/v1/chat/completions")
+            return httpEffect;
           if (!withDevCors) return withWildcardCors;
           if (request.headers.origin !== undefined) return withDevCors;
           if (request.method === "OPTIONS") {

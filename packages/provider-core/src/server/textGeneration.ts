@@ -118,7 +118,36 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+export interface ChatCompletionToolDeclaration {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly parameters?: Readonly<Record<string, unknown>> | undefined;
+}
+export type ChatCompletionToolChoice = "none" | "auto" | "required" | { readonly name: string };
+export interface ChatCompletionResponseFormat {
+  readonly type: "text" | "json_object" | "json_schema";
+  readonly json_schema?: Readonly<Record<string, unknown>> | undefined;
+}
+export interface ChatCompletionGenerationInput extends TranscriptionPostProcessingInput {
+  readonly tools: ReadonlyArray<ChatCompletionToolDeclaration>;
+  readonly toolChoice: ChatCompletionToolChoice;
+  readonly responseFormat?: ChatCompletionResponseFormat | undefined;
+}
+export interface ChatCompletionToolCall {
+  readonly id: string;
+  readonly name: string;
+  readonly argumentsJson: string;
+}
+export interface ChatCompletionGenerationResult {
+  readonly content: string | null;
+  readonly toolCalls: ReadonlyArray<ChatCompletionToolCall>;
+  readonly finishReason: "stop" | "tool_calls";
+}
+
 export interface ProviderTextGeneration {
+  readonly generateChatCompletion?: (
+    input: ChatCompletionGenerationInput,
+  ) => Effect.Effect<ChatCompletionGenerationResult, TextGenerationError>;
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

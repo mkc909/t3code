@@ -323,6 +323,42 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
       ),
   );
 
+  it.effect("keeps the exact chat model and disables shell tools", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ content: "ok", toolCalls: [] }),
+        models: ["other"],
+        requireArg: "--config features.shell_tool=false",
+        forbidArg: "--model other",
+      },
+      (service) =>
+        service.generateChatCompletion!({
+          cwd: process.cwd(),
+          prompt: "hello",
+          tools: [],
+          toolChoice: "none",
+          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+        }).pipe(Effect.map((result) => expect(result.content).toBe("ok"))),
+    ),
+  );
+
+  it.effect("fails chat closed when MCP discovery fails", () =>
+    withFakeCodexEnv(
+      { output: JSON.stringify({ content: "ok", toolCalls: [] }), mcpServers: 1 },
+      (service) =>
+        service.generateChatCompletion!({
+          cwd: process.cwd(),
+          prompt: "hello",
+          tools: [],
+          toolChoice: "none",
+          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+        }).pipe(
+          Effect.flip,
+          Effect.map((error) => expect(error.detail).toContain("MCP settings")),
+        ),
+    ),
+  );
+
   it.effect("drops the requested model's options when falling back to another model", () =>
     withFakeCodexEnv(
       {

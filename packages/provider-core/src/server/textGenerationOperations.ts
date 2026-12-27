@@ -1,3 +1,4 @@
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -20,6 +21,15 @@ import {
 } from "./textGenerationUtils.ts";
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
+
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeArgs = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+const ChatCompletionModelOutput = Schema.Struct({
+  content: Schema.NullOr(Schema.String),
+  toolCalls: Schema.Array(Schema.Struct({ name: Schema.String, argumentsJson: Schema.String })),
+});
 
 export type Operation = keyof ProviderTextGeneration;
 
@@ -207,6 +217,50 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     generateBranchName,
     generateThreadTitle,
     generateReviewGuide,
+    generateChatCompletion: Effect.fn(`${name}.generateChatCompletion`)(function* (input) {
+      const operation = "generateChatCompletion";
+      const { tools, toolChoice, responseFormat } = input;
+      const invalid = () =>
+        new TextGenerationError({ operation, detail: "Invalid tool call in chat completion." });
+      const options = yield* encodeJson({ tools, toolChoice, responseFormat }).pipe(
+        Effect.mapError(invalid),
+      );
+      const generated = yield* run({
+        operation,
+        cwd: input.cwd,
+        modelSelection: input.modelSelection,
+        outputSchema: ChatCompletionModelOutput,
+        prompt: [
+          "Respond as the assistant to the following conversation. Never execute tools. Request only declared functions.",
+          'Return only JSON of shape {"content":string|null,"toolCalls":[{"name":string,"argumentsJson":string}]}. Use [] for no calls. argumentsJson encodes a JSON object. Apply responseFormat to content only.',
+          options,
+          input.prompt,
+        ].join("\n"),
+      });
+      const calls = toolChoice === "none" || !tools.length ? [] : generated.toolCalls;
+      if (!calls.length && (toolChoice === "required" || typeof toolChoice === "object"))
+        return yield* invalid();
+      const toolCalls = [];
+      for (const call of calls) {
+        if (
+          !tools.some((tool) => tool.name === call.name) ||
+          (typeof toolChoice === "object" && toolChoice.name !== call.name)
+        )
+          return yield* invalid();
+        const args = yield* decodeArgs(call.argumentsJson).pipe(Effect.mapError(invalid));
+        const argumentsJson = yield* encodeJson(args).pipe(Effect.mapError(invalid));
+        toolCalls.push({
+          id: "call_" + SecureRandom.uuidV4Unsafe().replaceAll("-", ""),
+          name: call.name,
+          argumentsJson,
+        });
+      }
+      return {
+        content: generated.content,
+        toolCalls,
+        finishReason: toolCalls.length ? ("tool_calls" as const) : ("stop" as const),
+      };
+    }),
     generateTranscriptionPostProcessing,
   } satisfies ProviderTextGeneration;
 }

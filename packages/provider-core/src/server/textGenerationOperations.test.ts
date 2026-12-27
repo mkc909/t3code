@@ -26,3 +26,34 @@ it.effect("fails a thread title reply that is only the schema key", () =>
     assert.strictEqual(outcome.operation, "generateThreadTitle");
   }),
 );
+
+it.effect("normalizes declared calls, suppresses disabled tools and rejects invalid calls", () =>
+  Effect.gen(function* () {
+    const generate = (name: string, argumentsJson: string, disabled = false) =>
+      fromRunner("Stub", (request) =>
+        decodeJsonReply(
+          request,
+          "Stub",
+          JSON.stringify({ content: null, toolCalls: [{ name, argumentsJson }] }),
+        ),
+      ).generateChatCompletion!({
+        cwd: process.cwd(),
+        prompt: "test",
+        modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "m" },
+        tools: [{ name: "click" }, { name: "type" }],
+        toolChoice: disabled ? "none" : { name: "click" },
+      });
+    const result = yield* generate("click", "{ }");
+    assert.strictEqual(result.finishReason, "tool_calls");
+    assert.match(result.toolCalls[0]!.id, /^call_[a-f0-9]+$/);
+    assert.strictEqual(result.toolCalls[0]!.argumentsJson, "{}");
+    assert.deepEqual((yield* generate("other", "bad", true)).toolCalls, []);
+    for (const [name, args] of [
+      ["type", "{}"],
+      ["unknown", "{}"],
+      ["click", "bad"],
+    ] as const) {
+      assert.instanceOf(yield* Effect.flip(generate(name, args)), TextGenerationError);
+    }
+  }),
+);
