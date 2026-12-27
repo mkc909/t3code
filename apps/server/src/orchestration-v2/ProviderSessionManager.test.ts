@@ -4006,6 +4006,132 @@ it.effect(
 );
 
 it.effect(
+  "ProviderSessionManagerV2 renews an active thread's idle pin from providerThreadId-only activity",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-provider-thread-only-pin",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-provider-thread-only-pin-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-provider-thread-only-pin-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime: runtimeA,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        yield* offerAndWait(runtimeA, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: pin threadA at 1s; t=2s: still pinned (1s < 3s).
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Emit providerThreadId-only activity (appThreadId: null) for threadA.
+        yield* offerAndWait(runtimeA, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: { ...providerThreadA, appThreadId: null },
+        });
+
+        // t=3s: fresh pin starts at 3s. At t=4s and t=5s (past old t=4s expiry), threadA stays loaded.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=6s: 3s silent since t=3s pin start -> threadA unloads cleanly.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a"]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 3_000,
+            hasPendingBackgroundWorkForThread: (pt) =>
+              Effect.succeed(pt.nativeThreadRef?.nativeId === "native-a"),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
   "ProviderSessionManagerV2 does not renew a stale thread's pin when a sibling reports activity",
   () =>
     Effect.gen(function* () {

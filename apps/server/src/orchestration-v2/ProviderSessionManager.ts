@@ -346,10 +346,13 @@ function providerEventActivityTarget(
     case "plan.updated":
       return { threadId: event.plan.threadId };
     case "command_output.delta":
+      // Exhaustiveness-only here: the event pump returns early before calling this helper.
       return { threadId: event.threadId };
     case "provider_session.updated":
     case "background_work.updated":
     case "turn.terminal":
+      // turn.terminal is exhaustiveness-only here (handled via markIdle);
+      // background_work.updated currently omits threadId in CodexAdapterV2.
       return undefined;
   }
 }
@@ -374,7 +377,9 @@ function renewThreadIdlePin(
   }
   if (matchedThreadId === undefined) return idleThreadUnloads;
   const pending = idleThreadUnloads.get(matchedThreadId);
-  if (pending === undefined) return idleThreadUnloads;
+  if (pending === undefined || (pending.fiber === null && pending.pinnedSinceMs === null)) {
+    return idleThreadUnloads;
+  }
   const next = new Map(idleThreadUnloads);
   next.set(matchedThreadId, {
     ...pending,
@@ -1105,6 +1110,7 @@ export const layerWithOptions = (
         readonly onlyIfIdleGeneration?: number;
         readonly keepIfBusyOtherThan?: ReadonlyArray<ProviderThreadId>;
         readonly gracefulSubscribers?: boolean;
+        readonly onRemoved?: Effect.Effect<void>;
       }) =>
         Effect.acquireUseRelease(
           removeLiveEntry(input),
@@ -1113,6 +1119,9 @@ export const layerWithOptions = (
               onNone: () => Effect.void,
               onSome: (entry) =>
                 Effect.gen(function* () {
+                  if (input.onRemoved !== undefined) {
+                    yield* input.onRemoved;
+                  }
                   const releasedBackgroundTasks = yield* readReleasedBackgroundTasks({
                     entry,
                     reason: input.reason,
@@ -1228,6 +1237,7 @@ export const layerWithOptions = (
               : yield* probedRuntime.hasPendingBackgroundWork.pipe(
                   Effect.catchCause(() => Effect.succeed(false)),
                 );
+          let pinExpiredForMs: number | null = null;
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
@@ -1257,12 +1267,7 @@ export const layerWithOptions = (
               yield* Effect.sleep(Duration.millis(idleTimeoutMs));
               return yield* releaseIfStillIdle(input);
             }
-            yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
-              providerSessionId: input.providerSessionId,
-              pinnedForMs: now - pinnedSinceMs,
-              hasPendingWork: true,
-              pinExpired: true,
-            });
+            pinExpiredForMs = now - pinnedSinceMs;
           }
           // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.
           yield* releaseEntry({
@@ -1270,6 +1275,19 @@ export const layerWithOptions = (
             reason: "idle_timeout",
             cancelIdleFiber: false,
             onlyIfIdleGeneration: input.generation,
+            ...(pinExpiredForMs === null
+              ? {}
+              : {
+                  onRemoved: Effect.logWarning(
+                    "orchestration-v2.driver-session.idle-release-pin-expired",
+                    {
+                      providerSessionId: input.providerSessionId,
+                      pinnedForMs: pinExpiredForMs,
+                      hasPendingWork: true,
+                      pinExpired: true,
+                    },
+                  ),
+                }),
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -1737,19 +1755,31 @@ export const layerWithOptions = (
                 const now = yield* Clock.currentTimeMillis;
                 const pinnedSinceMs = pending.pinnedSinceMs ?? now;
                 if (now - pinnedSinceMs < maxIdlePinMs) {
-                  const previous = yield* updateIdleThreadUnload(
-                    input.providerSessionId,
-                    input.threadId,
-                    (current) =>
-                      current?.generation === input.generation &&
-                      current.activityGeneration === pending.activityGeneration
-                        ? { ...current, pinnedSinceMs }
-                        : current,
-                  );
-                  if (previous?.generation !== input.generation) {
+                  const pinDecision = yield* Ref.modify(sessions, (current) => {
+                    const latest = current.get(key);
+                    if (latest === undefined || latest.runtime !== entry.runtime) {
+                      return ["skipped" as const, current] as const;
+                    }
+                    const latestPending = latest.idleThreadUnloads.get(input.threadId);
+                    if (
+                      latestPending === undefined ||
+                      latestPending.generation !== input.generation
+                    ) {
+                      return ["skipped" as const, current] as const;
+                    }
+                    if (latestPending.activityGeneration !== pending.activityGeneration) {
+                      return ["activity_changed" as const, current] as const;
+                    }
+                    const idleThreadUnloads = new Map(latest.idleThreadUnloads);
+                    idleThreadUnloads.set(input.threadId, { ...latestPending, pinnedSinceMs });
+                    const updated = new Map(current);
+                    updated.set(key, { ...latest, idleThreadUnloads });
+                    return ["pinned" as const, updated] as const;
+                  });
+                  if (pinDecision === "skipped") {
                     return "skipped" as const;
                   }
-                  if (previous.activityGeneration !== pending.activityGeneration) {
+                  if (pinDecision === "activity_changed") {
                     return "deferred" as const;
                   }
                   yield* Effect.logInfo(
