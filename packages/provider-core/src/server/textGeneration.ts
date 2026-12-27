@@ -129,6 +129,8 @@ export interface ChatCompletionResponseFormat {
   readonly json_schema?: Readonly<Record<string, unknown>> | undefined;
 }
 export interface ChatCompletionGenerationInput extends TranscriptionPostProcessingInput {
+  readonly allowTextGenerators?: boolean;
+  readonly requireKnownQuota?: boolean;
   readonly tools: ReadonlyArray<ChatCompletionToolDeclaration>;
   readonly toolChoice: ChatCompletionToolChoice;
   readonly responseFormat?: ChatCompletionResponseFormat | undefined;
@@ -139,6 +141,11 @@ export interface ChatCompletionToolCall {
   readonly argumentsJson: string;
 }
 export interface ChatCompletionGenerationResult {
+  readonly usage?: {
+    readonly promptTokens: number;
+    readonly completionTokens: number;
+    readonly totalTokens: number;
+  };
   readonly content: string | null;
   readonly toolCalls: ReadonlyArray<ChatCompletionToolCall>;
   readonly finishReason: "stop" | "tool_calls";

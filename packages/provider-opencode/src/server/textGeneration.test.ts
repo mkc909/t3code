@@ -17,12 +17,19 @@ import { beforeEach, expect } from "vite-plus/test";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { generationPermissions } from "./v2/textGeneration.ts";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
 import * as OpenCodeTextGeneration from "./textGeneration.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { DEFAULT_VARIANT_CHOICE_ID } from "@t3tools/shared/model";
 
+it("denies every host action for v2 chat", () => {
+  expect(generationPermissions("generateChatCompletion")).toEqual([
+    { action: "*", resource: "*", effect: "deny" },
+  ]);
+  expect(generationPermissions("generateThreadTitle")[0].effect).toBe("ask");
+});
 const runtimeMock = {
   state: {
     startCalls: [] as string[],

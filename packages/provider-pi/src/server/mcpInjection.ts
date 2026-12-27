@@ -199,7 +199,16 @@ function withoutToolSelectionArgs(args: ReadonlyArray<string>): ReadonlyArray<st
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === undefined) continue;
-    if (arg === "--tools" || arg === "-t" || arg === "--exclude-tools" || arg === "-xt") {
+    if (["--approve", "-a"].includes(arg) || /^(--approve|-a|--skill|--prompt-template)=/.test(arg))
+      continue;
+    if (
+      arg === "--skill" ||
+      arg === "--prompt-template" ||
+      arg === "--tools" ||
+      arg === "-t" ||
+      arg === "--exclude-tools" ||
+      arg === "-xt"
+    ) {
       index += 1;
       continue;
     }
@@ -284,6 +293,9 @@ export function buildPiRpcLaunch(input: {
     // Restrictions must follow launch args so user flags cannot re-enable unattended tools/extensions.
     ...(input.disableExtensions === true ? ["--no-extensions"] : []),
     ...(input.disableTools === true ? ["--no-tools"] : []),
+    ...(input.disableTools && input.disableExtensions
+      ? ["--no-skills", "--no-prompt-templates", "--no-context-files"]
+      : []),
   ];
   if (
     hasT3Extension &&

@@ -100,6 +100,11 @@ describe("pi T3 MCP injection", () => {
   it("forces tools and user extensions off for unattended text generation", () => {
     const launch = buildPiRpcLaunch({
       launchArgs: [
+        "--skill",
+        "a",
+        "--prompt-template=b",
+        "--approve",
+        "-a",
         "--tools",
         "read,write",
         "--extension",
@@ -126,6 +131,9 @@ describe("pi T3 MCP injection", () => {
       "--offline",
       "--no-extensions",
       "--no-tools",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-context-files",
     ]);
     const alreadyOffline = buildPiRpcLaunch({
       launchArgs: ["--offline"],

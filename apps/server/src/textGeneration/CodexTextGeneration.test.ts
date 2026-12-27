@@ -53,7 +53,7 @@ interface FakeCodexInput {
   requireReasoningEffort?: string;
   forbidReasoningEffort?: boolean;
   requireArg?: string;
-  forbidArg?: string;
+  forbidArg?: string | readonly string[];
   stdinMustContain?: string;
   stdinMustNotContain?: string;
   mcpServers?: ReadonlyArray<{ name: string; enabled: boolean }> | number;
@@ -169,8 +169,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         "if (check.requireArg !== null && !originalArgs.includes(` ${check.requireArg} `)) {",
         '  fail("missing arg: " + check.requireArg, 8);',
         "}",
-        "if (check.forbidArg !== null && originalArgs.includes(` ${check.forbidArg} `)) {",
-        '  fail("forbidden arg: " + check.forbidArg, 9);',
+        "for (const arg of [check.forbidArg].flat()) if (arg !== null && originalArgs.includes(` ${arg} `)) {",
+        '  fail("forbidden arg: " + arg, 9);',
         "}",
         'if (check.requireImage && !seenImage) fail("missing --image input", 2);',
         "if (",
@@ -329,7 +329,15 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
         output: JSON.stringify({ content: "ok", toolCalls: [] }),
         models: ["other"],
         requireArg: "--config features.shell_tool=false",
-        forbidArg: "--model other",
+        launchArgs:
+          "--enable shell_tool --enable=unified_exec --enable js_repl --enable=multi_agent",
+        forbidArg: [
+          "--model other",
+          "--enable shell_tool",
+          "--enable=unified_exec",
+          "--enable js_repl",
+          "--enable=multi_agent",
+        ],
       },
       (service) =>
         service.generateChatCompletion!({
@@ -342,9 +350,14 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
     ),
   );
 
-  it.effect("fails chat closed when MCP discovery fails", () =>
+  it.effect.each([
+    { mcpServers: 1 },
+    { mcpServers: [{ name: "a.b", enabled: true }] },
+    { mcpServers: [{ name: "a=b", enabled: true }] },
+    { launchArgs: "--config mcp_servers.demo.enabled=true" },
+  ])("fails chat closed for unsafe MCP settings", (options) =>
     withFakeCodexEnv(
-      { output: JSON.stringify({ content: "ok", toolCalls: [] }), mcpServers: 1 },
+      { output: JSON.stringify({ content: "ok", toolCalls: [] }), ...options },
       (service) =>
         service.generateChatCompletion!({
           cwd: process.cwd(),

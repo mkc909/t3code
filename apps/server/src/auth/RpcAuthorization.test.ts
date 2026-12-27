@@ -1,4 +1,6 @@
 import {
+  AuthOpenAiCompatReadScope,
+  AuthOpenAiCompatOperateScope,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -134,6 +136,10 @@ describe("RPC scope middleware", () => {
   );
 
   it.effect.each([
+    {
+      scopes: [AuthOpenAiCompatReadScope, AuthOpenAiCompatOperateScope],
+      missing: AuthEnvironmentMaintainScope,
+    },
     { scopes: [AuthOrchestrationReadScope], missing: AuthEnvironmentMaintainScope },
     {
       scopes: [AuthOrchestrationReadScope, AuthEnvironmentMaintainScope],
@@ -154,7 +160,12 @@ describe("RPC scope middleware", () => {
         ),
       );
 
-      expect(yield* client[WS_METHODS.serverProbe]({})).toEqual({});
+      if (scopes.some((s) => s === AuthOrchestrationReadScope))
+        expect(yield* client[WS_METHODS.serverProbe]({})).toEqual({});
+      else
+        expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+        });
       expect(
         yield* client[WS_METHODS.serverRetryResourceTelemetry]({}).pipe(Effect.flip),
       ).toMatchObject({

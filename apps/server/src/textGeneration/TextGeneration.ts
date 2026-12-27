@@ -47,9 +47,34 @@ export class TextGeneration extends Context.Service<TextGeneration, ProviderText
   "t3/textGeneration/TextGeneration",
 ) {}
 
+export function chatQuotaStatus(
+  snapshot: ServerProvider,
+  now: number,
+  slug: string,
+): "available" | "unknown" | "exhausted" {
+  if (exhaustedUsageWindow(snapshot, now, slug)) return "exhausted";
+  const limits = snapshot.usageLimits;
+  if (!limits || limits.unavailable !== undefined) return "unknown";
+  const windows = limits.windows.filter(
+    (w) =>
+      (!w.modelIds || w.modelIds.includes(slug)) &&
+      (!w.providerIds || w.providerIds.includes(slug.split("/")[0] ?? "")),
+  );
+  if (
+    windows.some(
+      (w) =>
+        !Number.isFinite(w.usedPercent) || (w.resetsAt != null && !(Date.parse(w.resetsAt) > now)),
+    )
+  )
+    return "unknown";
+  return windows.some((w) => w.usedPercent != null && w.usedPercent < 100)
+    ? "available"
+    : "unknown";
+}
+// Only runners that can turn off host tools and extensions may serve chat.
+const CHAT_ISOLATED_DRIVERS = new Set(["codex", "claudeAgent", "opencode", "pi"]);
 export const supportsChat = (provider: ServerProvider) =>
-  // Cursor's plan runner can retry without its sandbox.
-  provider.driver !== "cursor" &&
+  CHAT_ISOLATED_DRIVERS.has(provider.driver) &&
   provider.enabled &&
   provider.installed &&
   provider.auth.status === "authenticated" &&
@@ -193,20 +218,28 @@ export const make = Effect.gen(function* () {
   const chat = Effect.fn("TextGeneration.chat")(function* (input: ChatCompletionGenerationInput) {
     const { instanceId, model } = input.modelSelection;
     const runner = yield* textGenerators.runner(instanceId);
+    if (runner && (input.allowTextGenerators !== true || input.requireKnownQuota !== false))
+      return yield* new TextGenerationError({
+        operation: "generateChatCompletion",
+        detail: "Custom generation requires explicit approval and quota policy.",
+      });
     if (runner)
       return yield* TextGenerationOperations.fromRunner("TextGenerator", runner)
         .generateChatCompletion!(input);
     const instance = yield* registry.getInstance(instanceId);
     const snapshot = instance && (yield* instance.snapshot.getSnapshot);
     const now = DateTime.toEpochMillis(yield* DateTime.now);
+    const quota = snapshot && chatQuotaStatus(snapshot, now, model);
     if (
       !instance?.textGeneration.generateChatCompletion ||
       !snapshot ||
+      snapshot.instanceId !== instanceId ||
       !supportsChat(snapshot) ||
       !snapshot.models.some(
         (candidate) => candidate.slug === model && candidate.supportsTextGeneration !== false,
       ) ||
-      exhaustedUsageWindow(snapshot, now, model)
+      quota === "exhausted" ||
+      (quota === "unknown" && input.requireKnownQuota !== false)
     ) {
       return yield* new TextGenerationError({
         operation: "generateChatCompletion",

@@ -19,6 +19,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
+  codexChatExecLaunchArgs,
   codexExecLaunchArgs,
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
@@ -318,7 +319,19 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       }
       const enabledMcpServers = discovered ?? [];
       const mcpServersOff = codexMcpServersOff(enabledMcpServers);
-      const execLaunchArgs = codexExecLaunchArgs(launchArgs);
+      const execLaunchArgs =
+        operation === "generateChatCompletion"
+          ? codexChatExecLaunchArgs(launchArgs)
+          : codexExecLaunchArgs(launchArgs);
+      if (
+        operation === "generateChatCompletion" &&
+        (enabledMcpServers.some((name) => /[.=]/.test(name)) ||
+          execLaunchArgs.some((arg) => /\bmcp_servers\b/.test(arg)))
+      )
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Cannot isolate Codex MCP settings.",
+        });
       // A launch-arg mcp_servers={...} table replaces ours and can re-enable dotted names.
       const launchArgsSetMcpTable = execLaunchArgs.some((arg) => /\bmcp_servers\s*=/.test(arg));
       const spawnCommand = yield* resolveSpawnCommand(

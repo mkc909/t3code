@@ -19,7 +19,12 @@ const isTextGenerationError = Schema.is(TextGenerationError);
 const GENERATION_TIMEOUT = "3 minutes";
 
 // Free models refuse denied read/shell permissions; ask and reject requests as they arrive.
-const GENERATION_PERMISSIONS = [{ action: "*", resource: "*", effect: "ask" }] as const;
+export const generationPermissions = (
+  operation: TextGenerationOperations.Request<Schema.Top>["operation"],
+) =>
+  [
+    { action: "*", resource: "*", effect: operation === "generateChatCompletion" ? "deny" : "ask" },
+  ] as const;
 
 // Provider error text stays in cause, outside detail.
 type Outcome =
@@ -126,7 +131,7 @@ const runOnServer = Effect.fn("Opencode2TextGeneration.runOnServer")(function* (
         id: Model.ID.make(parsed.modelID),
         ...(variant === undefined ? {} : { variant: Model.VariantID.make(variant) }),
       }),
-      permissions: GENERATION_PERMISSIONS,
+      permissions: generationPermissions(input.operation),
     });
     sessionId = session.id;
     yield* Effect.addFinalizer(() =>
