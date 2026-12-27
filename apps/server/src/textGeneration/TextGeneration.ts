@@ -1,7 +1,13 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import type { ChatCompletionGenerationInput } from "@t3tools/provider-core/server/textGeneration";
+import type {
+  ServerProvider,
+  ModelSelection,
+  ProjectId,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -40,6 +46,17 @@ export type {
 export class TextGeneration extends Context.Service<TextGeneration, ProviderTextGeneration>()(
   "t3/textGeneration/TextGeneration",
 ) {}
+
+export const supportsChat = (provider: ServerProvider) =>
+  // Cursor's plan runner can retry without its sandbox.
+  provider.driver !== "cursor" &&
+  provider.enabled &&
+  provider.installed &&
+  provider.auth.status === "authenticated" &&
+  provider.status !== "error" &&
+  provider.status !== "disabled" &&
+  isProviderAvailable(provider) &&
+  isProviderTextGenerationCapable(provider);
 
 type TextGenerationOp =
   | "generateCommitMessage"
@@ -173,7 +190,35 @@ export const make = Effect.gen(function* () {
       ),
     );
   });
+  const chat = Effect.fn("TextGeneration.chat")(function* (input: ChatCompletionGenerationInput) {
+    const { instanceId, model } = input.modelSelection;
+    const runner = yield* textGenerators.runner(instanceId);
+    if (runner)
+      return yield* TextGenerationOperations.fromRunner("TextGenerator", runner)
+        .generateChatCompletion!(input);
+    const instance = yield* registry.getInstance(instanceId);
+    const snapshot = instance && (yield* instance.snapshot.getSnapshot);
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    if (
+      !instance?.textGeneration.generateChatCompletion ||
+      !snapshot ||
+      !supportsChat(snapshot) ||
+      !snapshot.models.some(
+        (candidate) => candidate.slug === model && candidate.supportsTextGeneration !== false,
+      ) ||
+      exhaustedUsageWindow(snapshot, now, model)
+    ) {
+      return yield* new TextGenerationError({
+        operation: "generateChatCompletion",
+        detail: "The selected chat model is unavailable or unsupported.",
+      });
+    }
+    return yield* instance.textGeneration.generateChatCompletion(input);
+  });
   return TextGeneration.of({
+    generateChatCompletion: Effect.fn("TextGeneration.generateChatCompletion")(function* (input) {
+      return yield* installationGate.execute(input.modelSelection.instanceId, chat(input));
+    }),
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate(
         "generateCommitMessage",
