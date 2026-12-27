@@ -354,6 +354,8 @@ interface IdleThreadUnload {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly generation: number;
   readonly fiber: Fiber.Fiber<void, never> | null;
+  readonly pinnedSinceMs: number | null;
+  readonly activityGeneration: number;
 }
 
 type ProviderSessionEventSignal =
@@ -409,6 +411,121 @@ function sessionScopedArtifactThreadId(
     default:
       return undefined;
   }
+}
+
+interface ProviderEventActivityTarget {
+  readonly threadId?: ThreadId;
+  readonly providerThreadId?: ProviderThreadId;
+}
+
+function providerEventActivityTarget(
+  event: ProviderAdapter.ProviderAdapterV2Event,
+): ProviderEventActivityTarget | undefined {
+  switch (event.type) {
+    case "app_thread.created":
+      return { threadId: event.appThread.id };
+    case "provider_thread.updated":
+      return event.providerThread.appThreadId === null
+        ? { providerThreadId: event.providerThread.id }
+        : {
+            threadId: event.providerThread.appThreadId,
+            providerThreadId: event.providerThread.id,
+          };
+    case "thread_model_selection.updated":
+      return { threadId: event.threadId };
+    case "provider_turn.updated":
+      return event.threadId === undefined
+        ? { providerThreadId: event.providerTurn.providerThreadId }
+        : {
+            threadId: event.threadId,
+            providerThreadId: event.providerTurn.providerThreadId,
+          };
+    case "node.updated":
+      return event.node.providerThreadId === null
+        ? { threadId: event.node.threadId }
+        : {
+            threadId: event.node.threadId,
+            providerThreadId: event.node.providerThreadId,
+          };
+    case "subagent.updated":
+      return event.subagent.providerThreadId === null
+        ? { threadId: event.subagent.threadId }
+        : {
+            threadId: event.subagent.threadId,
+            providerThreadId: event.subagent.providerThreadId,
+          };
+    case "message.updated":
+      return { threadId: event.message.threadId };
+    case "turn_item.updated":
+      return event.turnItem.providerThreadId === null ||
+        event.turnItem.providerThreadId === undefined
+        ? { threadId: event.turnItem.threadId }
+        : {
+            threadId: event.turnItem.threadId,
+            providerThreadId: event.turnItem.providerThreadId,
+          };
+    case "steer.updated":
+      return { threadId: event.threadId };
+    case "background_work.lost":
+      return {
+        threadId: event.threadId,
+        providerThreadId: event.providerThreadId,
+      };
+    case "runtime_request.updated":
+      return event.threadId === undefined ? undefined : { threadId: event.threadId };
+    case "plan.updated":
+      return { threadId: event.plan.threadId };
+    case "command_output.delta":
+    case "prompt_suggestion.updated":
+      // Exhaustiveness-only here: the event pump returns early before calling this helper.
+      return { threadId: event.threadId };
+    case "provider_session.updated":
+    case "background_work.updated":
+    case "turn.terminal":
+      // turn.terminal is handled via markIdle; background_work.updated omits thread ids.
+      return undefined;
+  }
+}
+
+function renewThreadIdlePin(
+  idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>,
+  target: ProviderEventActivityTarget,
+): ReadonlyMap<ProviderThreadId, IdleThreadUnload> {
+  if (idleThreadUnloads.size === 0) return idleThreadUnloads;
+  if (target.providerThreadId !== undefined) {
+    const pending = idleThreadUnloads.get(target.providerThreadId);
+    if (
+      pending === undefined ||
+      (target.threadId !== undefined && pending.threadId !== target.threadId) ||
+      (pending.fiber === null && pending.pinnedSinceMs === null)
+    ) {
+      return idleThreadUnloads;
+    }
+    const next = new Map(idleThreadUnloads);
+    next.set(target.providerThreadId, {
+      ...pending,
+      pinnedSinceMs: null,
+      activityGeneration: pending.activityGeneration + 1,
+    });
+    return next;
+  }
+  if (target.threadId === undefined) return idleThreadUnloads;
+  let next: Map<ProviderThreadId, IdleThreadUnload> | undefined;
+  for (const [providerThreadId, pending] of idleThreadUnloads) {
+    if (
+      pending.threadId !== target.threadId ||
+      (pending.fiber === null && pending.pinnedSinceMs === null)
+    ) {
+      continue;
+    }
+    next ??= new Map(idleThreadUnloads);
+    next.set(providerThreadId, {
+      ...pending,
+      pinnedSinceMs: null,
+      activityGeneration: pending.activityGeneration + 1,
+    });
+  }
+  return next ?? idleThreadUnloads;
 }
 
 function providerThreadRuntimeKey(
@@ -1526,6 +1643,7 @@ export const layerWithOptions = (
         readonly keepIf?: Effect.Effect<boolean>;
         readonly gracefulSubscribers?: boolean;
         readonly eventStreamCause?: Cause.Cause<ProviderAdapter.ProviderAdapterV2Error>;
+        readonly onRemoved?: Effect.Effect<void>;
       }) =>
         Effect.acquireUseRelease(
           removeLiveEntry(input),
@@ -1534,6 +1652,9 @@ export const layerWithOptions = (
               onNone: () => Effect.void,
               onSome: (entry) =>
                 Effect.gen(function* () {
+                  if (input.onRemoved !== undefined) {
+                    yield* input.onRemoved.pipe(Effect.ignoreCause);
+                  }
                   const detachedThread =
                     input.detachedThreadId === undefined
                       ? {}
@@ -1672,6 +1793,7 @@ export const layerWithOptions = (
                 ),
               ),
             );
+          let pinExpiredForMs: number | undefined;
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
@@ -1696,15 +1818,12 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
-              });
+              }).pipe(Effect.ignoreCause);
               // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
               yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
               return yield* releaseIfStillIdle(input);
             }
-            yield* Effect.logWarning("orchestration-v2.driver-session.idle-release-pin-expired", {
-              providerSessionId: input.providerSessionId,
-              pinnedForMs: now - pinnedSinceMs,
-            });
+            pinExpiredForMs = now - pinnedSinceMs;
           }
           // Closing skips the threads' own idle unloads, so archive delivered children first.
           yield* Effect.forEach(
@@ -1725,6 +1844,17 @@ export const layerWithOptions = (
             reason: "idle_timeout",
             cancelIdleFiber: false,
             onlyIfIdleGeneration: input.generation,
+            ...(pinExpiredForMs === undefined
+              ? {}
+              : {
+                  onRemoved: Effect.logWarning(
+                    "orchestration-v2.driver-session.idle-release-pin-expired",
+                    {
+                      providerSessionId: input.providerSessionId,
+                      pinnedForMs: pinExpiredForMs,
+                    },
+                  ).pipe(Effect.ignoreCause),
+                }),
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -1755,14 +1885,72 @@ export const layerWithOptions = (
       // reporting progress (a long Claude workflow) is never cut off; only work
       // that went silent for maxIdlePinMs is released. Progress events can be
       // frequent, so keep this untraced.
+      interface ScheduleIdleReleaseOptions {
+        readonly providerActivity?: boolean;
+        readonly activityTarget?: ProviderEventActivityTarget;
+        readonly runtime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      }
+
+      const renewPinForActivityFast = (
+        entry: LiveSessionEntry,
+        target: ProviderEventActivityTarget,
+      ) =>
+        Ref.update(sessions, (current) => {
+          const key = sessionKey(entry.runtime.providerSessionId);
+          const latest = current.get(key);
+          if (latest === undefined || latest.runtime !== entry.runtime) {
+            return current;
+          }
+          const idleThreadUnloads = renewThreadIdlePin(latest.idleThreadUnloads, target);
+          const clearSessionPin = latest.pinnedSinceMs !== null;
+          if (!clearSessionPin && idleThreadUnloads === latest.idleThreadUnloads) {
+            return current;
+          }
+          const updated = new Map(current);
+          updated.set(key, {
+            ...latest,
+            ...(clearSessionPin ? { pinnedSinceMs: null } : {}),
+            idleThreadUnloads,
+          });
+          return updated;
+        });
+
       const scheduleIdleReleaseInternal = Effect.fnUntraced(function* (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: ScheduleIdleReleaseOptions,
       ) {
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
         const entry = current.get(key);
-        if (entry === undefined || entry.busyTurns.size > 0) {
+        if (
+          entry === undefined ||
+          (options?.runtime !== undefined && entry.runtime !== options.runtime)
+        ) {
+          return;
+        }
+        if (entry.busyTurns.size > 0) {
+          if (options?.providerActivity === true && options.activityTarget !== undefined) {
+            const target = options.activityTarget;
+            yield* Ref.update(sessions, (latest) => {
+              const latestEntry = latest.get(key);
+              if (
+                latestEntry === undefined ||
+                (options.runtime !== undefined && latestEntry.runtime !== options.runtime)
+              ) {
+                return latest;
+              }
+              const idleThreadUnloads = renewThreadIdlePin(latestEntry.idleThreadUnloads, target);
+              if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
+                return latest;
+              }
+              const updated = new Map(latest);
+              updated.set(key, {
+                ...latestEntry,
+                idleThreadUnloads,
+              });
+              return updated;
+            });
+          }
           return;
         }
 
@@ -1772,20 +1960,44 @@ export const layerWithOptions = (
           Effect.andThen(releaseIfStillIdle({ providerSessionId, generation })),
           Effect.forkIn(layerScope),
         );
+        let committed = false;
         yield* Ref.update(sessions, (latest) => {
           const latestEntry = latest.get(key);
-          if (latestEntry === undefined || latestEntry.busyTurns.size > 0) {
+          if (
+            latestEntry === undefined ||
+            (options?.runtime !== undefined && latestEntry.runtime !== options.runtime)
+          ) {
             return latest;
           }
+          const idleThreadUnloads =
+            options?.providerActivity === true && options.activityTarget !== undefined
+              ? renewThreadIdlePin(latestEntry.idleThreadUnloads, options.activityTarget)
+              : latestEntry.idleThreadUnloads;
+          if (latestEntry.busyTurns.size > 0) {
+            if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
+              return latest;
+            }
+            const updated = new Map(latest);
+            updated.set(key, {
+              ...latestEntry,
+              idleThreadUnloads,
+            });
+            return updated;
+          }
+          committed = true;
           const updated = new Map(latest);
           updated.set(key, {
             ...latestEntry,
             idleGeneration: generation,
             idleFiber,
+            idleThreadUnloads,
             ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
           });
           return updated;
         });
+        if (!committed) {
+          yield* cancelIdleFiber(idleFiber);
+        }
       });
 
       const scheduleIdleRelease = (providerSessionId: ProviderSessionId) =>
@@ -1793,7 +2005,7 @@ export const layerWithOptions = (
 
       const touchActivity = (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: ScheduleIdleReleaseOptions,
       ) =>
         withActivityError(
           providerSessionId,
@@ -2046,15 +2258,16 @@ export const layerWithOptions = (
         providerSessionId: ProviderSessionId,
         providerThreadId: ProviderThreadId,
         runOrdinal: number,
+        runtime?: ProviderAdapter.ProviderAdapterV2SessionRuntime,
       ) =>
         withActivityError(
           providerSessionId,
           Effect.gen(function* () {
             const key = sessionKey(providerSessionId);
-            yield* Ref.update(sessions, (current) => {
+            const matched = yield* Ref.modify(sessions, (current) => {
               const entry = current.get(key);
-              if (entry === undefined) {
-                return current;
+              if (entry === undefined || (runtime !== undefined && entry.runtime !== runtime)) {
+                return [false, current] as const;
               }
               const busyTurns = new Set(entry.busyTurns);
               busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
@@ -2063,9 +2276,13 @@ export const layerWithOptions = (
                 ...entry,
                 busyTurns,
               });
-              return updated;
+              return [true, updated] as const;
             });
-            yield* scheduleIdleReleaseInternal(providerSessionId);
+            if (!matched) return;
+            yield* scheduleIdleReleaseInternal(
+              providerSessionId,
+              runtime === undefined ? undefined : { runtime },
+            );
             yield* scheduleThreadUnload(providerSessionId, providerThreadId);
           }),
         );
@@ -2125,6 +2342,8 @@ export const layerWithOptions = (
               providerThread: input.providerThread,
               generation: (current?.generation ?? 0) + 1,
               fiber: null,
+              pinnedSinceMs: null,
+              activityGeneration: 0,
             }),
           );
           yield* cancelIdleFiber(previous?.fiber ?? null);
@@ -2220,14 +2439,72 @@ export const layerWithOptions = (
               ) {
                 return "skipped" as const;
               }
-              // Unloading kills background terminals; keep threads with pending work loaded.
+              // Unloading kills background terminals; keep threads with pending work loaded
+              // until the thread's idle pin budget expires.
               const hasPendingWork =
                 entry.runtime.hasPendingBackgroundWorkForThread === undefined
                   ? false
                   : yield* entry.runtime
                       .hasPendingBackgroundWorkForThread(pending.providerThread)
                       .pipe(Effect.catchCause(() => Effect.succeed(false)));
-              if (hasPendingWork) return { retryAfterMs: idleTimeoutFor(entry.runtime) };
+              let pinExpiredForMs: number | undefined;
+              if (hasPendingWork) {
+                const now = yield* Clock.currentTimeMillis;
+                const pinnedSinceMs = pending.pinnedSinceMs ?? now;
+                if (now - pinnedSinceMs < maxIdlePinMs) {
+                  const deferOutcome = yield* Ref.modify(
+                    sessions,
+                    (
+                      current,
+                    ): readonly [
+                      "skipped" | "renewed" | "deferred",
+                      Map<string, LiveSessionEntry>,
+                    ] => {
+                      const latest = current.get(key);
+                      const latestPending = latest?.idleThreadUnloads.get(input.providerThreadId);
+                      if (
+                        latest === undefined ||
+                        latest.runtime !== entry.runtime ||
+                        latestPending === undefined ||
+                        latestPending.generation !== input.generation ||
+                        !latest.attachedThreadIds.has(input.threadId) ||
+                        hasBusyTurn(latest, pending.providerThread.id)
+                      ) {
+                        return ["skipped", current];
+                      }
+                      if (latestPending.activityGeneration !== pending.activityGeneration) {
+                        return ["renewed", current];
+                      }
+                      const idleThreadUnloads = new Map(latest.idleThreadUnloads);
+                      idleThreadUnloads.set(input.providerThreadId, {
+                        ...latestPending,
+                        pinnedSinceMs,
+                      });
+                      const updated = new Map(current);
+                      updated.set(key, {
+                        ...latest,
+                        idleThreadUnloads,
+                      });
+                      return ["deferred", updated];
+                    },
+                  );
+                  if (deferOutcome === "skipped") return "skipped" as const;
+                  if (deferOutcome === "renewed") {
+                    return { retryAfterMs: idleTimeoutFor(entry.runtime) };
+                  }
+                  yield* Effect.logInfo(
+                    "orchestration-v2.driver-session.idle-thread-unload-deferred",
+                    {
+                      providerSessionId: input.providerSessionId,
+                      threadId: input.threadId,
+                      providerThreadId: pending.providerThread.id,
+                      pinnedForMs: now - pinnedSinceMs,
+                    },
+                  ).pipe(Effect.ignoreCause);
+                  return { retryAfterMs: idleTimeoutFor(entry.runtime) };
+                }
+                pinExpiredForMs = now - pinnedSinceMs;
+              }
               const child = yield* delegatedChildArchive(input.threadId);
               // Unloading now would miss the archive once the parent takes the result.
               if (child === "awaiting_delivery") {
@@ -2235,17 +2512,31 @@ export const layerWithOptions = (
               }
               const archive = child === "ready";
               if (input.archiveOnly === true && !archive) return "skipped" as const;
-              // null when skipped, otherwise whether this native thread is the app thread's loaded one.
-              const unloadsLoadedThread = yield* Ref.modify(
+              const commitOutcome = yield* Ref.modify(
                 sessions,
-                (current): readonly [boolean | null, Map<string, LiveSessionEntry>] => {
+                (
+                  current,
+                ): readonly [
+                  (
+                    | { readonly status: "skipped" | "renewed" }
+                    | { readonly status: "unloaded"; readonly isCurrent: boolean }
+                  ),
+                  Map<string, LiveSessionEntry>,
+                ] => {
                   const latest = current.get(key);
+                  const latestPending = latest?.idleThreadUnloads.get(input.providerThreadId);
                   if (
-                    latest?.runtime !== entry.runtime ||
-                    latest.idleThreadUnloads.get(input.providerThreadId)?.generation !==
-                      input.generation
+                    latest === undefined ||
+                    latest.runtime !== entry.runtime ||
+                    latestPending === undefined ||
+                    latestPending.generation !== input.generation ||
+                    !latest.attachedThreadIds.has(input.threadId) ||
+                    hasBusyTurn(latest, pending.providerThread.id)
                   ) {
-                    return [null, current];
+                    return [{ status: "skipped" }, current];
+                  }
+                  if (latestPending.activityGeneration !== pending.activityGeneration) {
+                    return [{ status: "renewed" }, current];
                   }
                   const idleThreadUnloads = new Map(latest.idleThreadUnloads);
                   idleThreadUnloads.delete(input.providerThreadId);
@@ -2264,10 +2555,26 @@ export const layerWithOptions = (
                     loadedProviderThreadKeyByThread,
                     idleThreadUnloads,
                   });
-                  return [isCurrent, updated];
+                  return [{ status: "unloaded", isCurrent }, updated];
                 },
               );
-              if (unloadsLoadedThread === null) return "skipped" as const;
+              if (commitOutcome.status !== "unloaded") {
+                return commitOutcome.status === "skipped"
+                  ? ("skipped" as const)
+                  : { retryAfterMs: idleTimeoutFor(entry.runtime) };
+              }
+              const unloadsLoadedThread = commitOutcome.isCurrent;
+              if (pinExpiredForMs !== undefined) {
+                yield* Effect.logWarning(
+                  "orchestration-v2.driver-session.idle-thread-unload-pin-expired",
+                  {
+                    providerSessionId: input.providerSessionId,
+                    threadId: input.threadId,
+                    providerThreadId: pending.providerThread.id,
+                    pinnedForMs: pinExpiredForMs,
+                  },
+                ).pipe(Effect.ignoreCause);
+              }
               const unload = (archiveThread: boolean) =>
                 unloadThread({
                   providerThread: pending.providerThread,
@@ -3022,7 +3329,9 @@ export const layerWithOptions = (
             if (shutdownSignal.received) return Effect.void;
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
-              return commandOutput.append(nativeEvent);
+              return renewPinForActivityFast(entry, { threadId: nativeEvent.threadId }).pipe(
+                Effect.andThen(commandOutput.append(nativeEvent)),
+              );
             }
             // A query process can exit under a live session, after the run's last event.
             if (nativeEvent.type === "background_work.lost") {
@@ -3079,6 +3388,10 @@ export const layerWithOptions = (
               lastSessionStatus = event.providerSession.status;
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
             }
+            const activityTarget =
+              event.type === "turn.terminal" || metadataOnly
+                ? undefined
+                : providerEventActivityTarget(event);
             return observeActivity(
               entry.runtime.providerSessionId,
               event.type === "turn.terminal"
@@ -3086,10 +3399,15 @@ export const layerWithOptions = (
                     entry.runtime.providerSessionId,
                     event.providerThreadId,
                     event.runOrdinal,
+                    entry.runtime,
                   )
                 : metadataOnly
                   ? Effect.void
-                  : touchActivity(entry.runtime.providerSessionId, { providerActivity: true }),
+                  : touchActivity(entry.runtime.providerSessionId, {
+                      providerActivity: true,
+                      runtime: entry.runtime,
+                      ...(activityTarget === undefined ? {} : { activityTarget }),
+                    }),
             ).pipe(
               Effect.andThen(armRetryStall),
               Effect.andThen(
