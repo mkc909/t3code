@@ -131,6 +131,44 @@ const reviewGuideInput = {
 };
 
 it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
+  it.effect("isolates chat settings and refuses managed MCP", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const settingsLog = yield* fs.makeTempFileScoped();
+      const run = withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { content: "ok", toolCalls: [] } }),
+          settingsLog,
+          argsMustContain: "--setting-sources  --disable-slash-commands",
+          claudeConfig: {
+            launchArgs: `--settings '{"permissions":{"allow":["Read"],"deny":["Write"]},"additionalDirectories":["."],"enabledMcpjsonServers":["local"]}'`,
+          },
+        },
+        (service) =>
+          service.generateChatCompletion!({
+            cwd: process.cwd(),
+            modelSelection: reviewGuideInput.modelSelection,
+            prompt: "hello",
+            tools: [],
+            toolChoice: "none",
+          }),
+      );
+      yield* run;
+      expect(JSON.parse(yield* fs.readFileString(settingsLog))).toEqual({
+        permissions: { deny: ["Write"] },
+        disableAllHooks: true,
+      });
+      const error = yield* run.pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          exists: (path) =>
+            path.endsWith("managed-mcp.json") ? Effect.succeed(true) : fs.exists(path),
+        }),
+        Effect.flip,
+      );
+      expect(error).toMatchObject({ detail: expect.stringContaining("Managed MCP") });
+    }).pipe(Effect.scoped),
+  );
   it.effect("reads a relative settings path for a review guide from the project folder", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

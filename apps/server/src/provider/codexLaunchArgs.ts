@@ -84,6 +84,17 @@ const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<s
     return !(args[index - 1] === "--enable" && features.has(arg));
   });
 
+const CHAT_DISABLED_FEATURES = new Set([
+  ...EXEC_DISABLED_FEATURES,
+  "shell_tool",
+  "unified_exec",
+  "js_repl",
+  "multi_agent",
+]);
+
+export const codexChatExecLaunchArgs = (launchArgs?: string) =>
+  omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), CHAT_DISABLED_FEATURES);
+
 export const codexExecLaunchArgs = (launchArgs?: string) =>
   omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), EXEC_DISABLED_FEATURES);
 

@@ -11,6 +11,8 @@ import {
   AuthPreviewOperateScope,
   AuthProvidersManageScope,
   AuthRelayReadScope,
+  AuthOpenAiCompatReadScope,
+  AuthOpenAiCompatOperateScope,
   AuthRelayConfigureScope,
   AuthRelayWriteScope,
   AuthSettingsWriteScope,
@@ -105,6 +107,16 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
     scope: AuthRelayWriteScope,
     title: msg("Manage relay"),
     description: msg("Update relay preferences or unlink T3 Connect."),
+  },
+  {
+    scope: AuthOpenAiCompatReadScope,
+    title: msg("List chat models"),
+    description: msg("List approved models through the OpenAI-compatible API."),
+  },
+  {
+    scope: AuthOpenAiCompatOperateScope,
+    title: msg("Generate chat completions"),
+    description: msg("Request chat completions through the OpenAI-compatible API."),
   },
   {
     scope: AuthRelayConfigureScope,

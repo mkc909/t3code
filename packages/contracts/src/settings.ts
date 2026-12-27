@@ -1407,7 +1407,40 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+export const OpenAiCompatAllowedProvider = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  models: Schema.NonEmptyArray(TrimmedNonEmptyString),
+});
+export type OpenAiCompatAllowedProvider = typeof OpenAiCompatAllowedProvider.Type;
+const origins = Schema.Array(TrimmedNonEmptyString);
+export const OpenAiCompatRolePolicy = Schema.Struct({
+  allowedProviders: Schema.Array(OpenAiCompatAllowedProvider).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  defaultModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  fallbackModelSelections: Schema.Array(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  allowTextGenerators: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  requireKnownQuota: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  allowedOrigins: Schema.optionalKey(origins),
+});
+export type OpenAiCompatRolePolicy = typeof OpenAiCompatRolePolicy.Type;
+export const OpenAiCompatSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  allowedOrigins: origins.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  roles: Schema.Record(TrimmedNonEmptyString, OpenAiCompatRolePolicy).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  maxConcurrentRequests: Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+    Schema.withDecodingDefault(Effect.succeed(4)),
+  ),
+});
+export type OpenAiCompatSettings = typeof OpenAiCompatSettings.Type;
 export const ServerSettings = Schema.Struct({
+  openAiCompat: OpenAiCompatSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
@@ -1857,6 +1890,7 @@ const ModelSelectionPatch = Schema.Struct({
 });
 
 export const ServerSettingsPatch = Schema.Struct({
+  openAiCompat: Schema.optionalKey(OpenAiCompatSettings),
   setModelFavorites: Schema.optionalKey(
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),
@@ -2076,7 +2110,10 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
+    if (key === "openAiCompat") {
+      changesAccess = true;
+      changesProviders = true;
+    } else if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
       changesAccess = true;
     } else if (
       key === "providers" ||

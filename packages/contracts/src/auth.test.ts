@@ -6,12 +6,16 @@ import {
   AuthEnvironmentScope,
   authScopeRequiredResponse,
   AuthGrantScopes,
+  AuthAdministrativeClientScopes,
+  AuthOpenAiCompatReadScope,
+  AuthOpenAiCompatOperateScope,
   AuthStandardClientScopes,
   authScopeResponse,
   AuthSessionState,
   sessionGrantsScope,
 } from "./auth.ts";
 
+const decodeGrantScopes = Schema.decodeSync(AuthGrantScopes);
 describe("authorization grants", () => {
   it("decodes legacy review credentials without offering them in new grants", () => {
     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);
@@ -39,6 +43,12 @@ describe("authorization grants", () => {
 
   const decodeOldScopes = Schema.decodeUnknownSync(oldScopes);
 
+  it("issues dedicated chat grants only by explicit selection", () => {
+    const scopes = [AuthOpenAiCompatReadScope, AuthOpenAiCompatOperateScope];
+    expect(decodeGrantScopes(scopes)).toEqual(scopes);
+    expect(authScopeResponse(scopes)).toEqual({ scopes: [], permissions: scopes });
+    for (const scope of scopes) expect(AuthAdministrativeClientScopes).not.toContain(scope);
+  });
   it.each(AuthEnvironmentScope.literals)(
     "keeps %s permission errors decodable by old clients",
     (scope) => {

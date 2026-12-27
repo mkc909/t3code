@@ -48,7 +48,11 @@ export const AuthAccessWriteScope = "access:write" as const;
 export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
+export const AuthOpenAiCompatReadScope = "openai-compat:read" as const;
+export const AuthOpenAiCompatOperateScope = "openai-compat:operate" as const;
 export const AuthEnvironmentScope = Schema.Literals([
+  AuthOpenAiCompatReadScope,
+  AuthOpenAiCompatOperateScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
@@ -116,9 +120,13 @@ const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>>
 export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentScope) {
   return {
     requiredScope:
-      requiredPermission === AuthRelayConfigureScope
-        ? AuthRelayWriteScope
-        : (legacyParents[requiredPermission] ?? requiredPermission),
+      requiredPermission === AuthOpenAiCompatReadScope
+        ? AuthOrchestrationReadScope
+        : requiredPermission === AuthOpenAiCompatOperateScope
+          ? AuthOrchestrationOperateScope
+          : requiredPermission === AuthRelayConfigureScope
+            ? AuthRelayWriteScope
+            : (legacyParents[requiredPermission] ?? requiredPermission),
     requiredPermission,
   };
 }
