@@ -334,7 +334,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
-    readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
+    readonly hasPendingBackgroundWorkForThread?: (
+      providerThread: OrchestrationV2ProviderThread,
+    ) => Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void>;
@@ -424,7 +426,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.hasPendingBackgroundWorkForThread === undefined
             ? {}
             : {
-                hasPendingBackgroundWorkForThread: () => options.hasPendingBackgroundWorkForThread!,
+                hasPendingBackgroundWorkForThread: options.hasPendingBackgroundWorkForThread,
               }),
           ensureThread: () => unimplemented("ensureThread unused in test"),
           resumeThread: (threadInput) =>
@@ -482,7 +484,9 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
-  readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
+  readonly hasPendingBackgroundWorkForThread?: (
+    providerThread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void>;
@@ -3818,4 +3822,739 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+const runMultiThreadTurn = Effect.fnUntraced(function* (input: {
+  readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  readonly threadId: ThreadId;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly runOrdinal?: number;
+}) {
+  const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const runOrdinal = input.runOrdinal ?? 1;
+  const runId = idAllocator.derive.run({ threadId: input.threadId, ordinal: runOrdinal });
+  const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+  const rootNodeId = idAllocator.derive.rootNode({ runId });
+  const appThread = (yield* projectionStore.getThreadProjection(input.threadId)).thread;
+  yield* input.runtime.startTurn({
+    appThread,
+    threadId: input.threadId,
+    runId,
+    runOrdinal,
+    providerTurnOrdinal: runOrdinal,
+    attemptId,
+    rootNodeId,
+    providerThread: input.providerThread,
+    message: {
+      createdBy: "user",
+      creationSource: "web",
+      messageId: yield* idAllocator.allocate.message({
+        threadId: input.threadId,
+        ordinal: runOrdinal,
+      }),
+      text: "hello",
+      attachments: [],
+    },
+    modelSelection,
+    runtimePolicy,
+  });
+});
+
+const flushEffects = Effect.gen(function* () {
+  for (let i = 0; i < 10; i += 1) {
+    yield* Effect.yieldNow;
+  }
+});
+
+const offerAndWait = Effect.fnUntraced(function* (
+  runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  queue: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>,
+  event: ProviderAdapter.ProviderAdapterV2Event,
+) {
+  const sub = yield* runtime.subscribeEvents!;
+  yield* Queue.offer(queue, event);
+  const received = yield* sub.events.pipe(Stream.runHead);
+  assert.isTrue(Option.isSome(received));
+});
+
+it.effect(
+  "ProviderSessionManagerV2 renews an active thread's idle pin even when a sibling turn is busy",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-busy-sibling-pin",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-busy-sibling-pin-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-busy-sibling-pin-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime: runtimeA,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        // Complete only threadA; threadB stays busy throughout.
+        yield* offerAndWait(runtimeA, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: pin threadA at 1s; t=2s: still pinned (1s < 3s).
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Emit activity for threadA while threadB is still busy; this must reset threadA's pin.
+        yield* offerAndWait(runtimeA, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: providerThreadA,
+        });
+
+        // t=3s: fresh pin starts at 3s. At t=4s and t=5s (past old t=4s expiry), threadA stays loaded.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=6s: 3s silent since t=3s pin start -> threadA unloads cleanly.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a"]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 3_000,
+            hasPendingBackgroundWorkForThread: (pt) =>
+              Effect.succeed(pt.nativeThreadRef?.nativeId === "native-a"),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 renews an active thread's idle pin from providerThreadId-only activity",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-provider-thread-only-pin",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-provider-thread-only-pin-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-provider-thread-only-pin-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime: runtimeA,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        yield* offerAndWait(runtimeA, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: pin threadA at 1s; t=2s: still pinned (1s < 3s).
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Emit providerThreadId-only activity (appThreadId: null) for threadA.
+        yield* offerAndWait(runtimeA, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: { ...providerThreadA, appThreadId: null },
+        });
+
+        // t=3s: fresh pin starts at 3s. At t=4s and t=5s (past old t=4s expiry), threadA stays loaded.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=6s: 3s silent since t=3s pin start -> threadA unloads cleanly.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a"]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 3_000,
+            hasPendingBackgroundWorkForThread: (pt) =>
+              Effect.succeed(pt.nativeThreadRef?.nativeId === "native-a"),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 does not renew a stale thread's pin when a sibling reports activity",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-sibling-pin-isolation",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-sibling-pin-isolation-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-sibling-pin-isolation-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtimeA = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime: runtimeA,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        yield* offerAndWait(runtimeA, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* offerAndWait(runtimeA, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadB.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-b",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: both threads pin at 1s.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=2s: sibling A reports activity; stale sibling B must NOT be renewed.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* offerAndWait(runtimeA, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: providerThreadA,
+        });
+
+        // Also send a session-level event; it must NOT renew stale sibling B.
+        yield* offerAndWait(runtimeA, queue, {
+          type: "provider_session.updated",
+          driver: CODEX_DRIVER,
+          providerSession: runtimeA.providerSession,
+        });
+
+        // t=3s: threadA starts a fresh pin at 3s; threadB stays pinned since 1s (2s < 3s).
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=4s: threadB expires (4s - 1s >= 3s) and unloads; threadA remains loaded.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-b"]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 3_000,
+            hasPendingBackgroundWork: Effect.succeed(true),
+            hasPendingBackgroundWorkForThread: () => Effect.succeed(true),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 does not unload or restore an old pin when activity arrives during the pending-work probe",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const probeCount = yield* Ref.make(0);
+      const armed = yield* Ref.make(false);
+      const probeEntered = yield* Deferred.make<void>();
+      const probeGate = yield* Deferred.make<void>();
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-activity-during-probe",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-activity-during-probe-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-activity-during-probe-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        // Keep a sibling turn busy so session-level idle release does not close the session.
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        yield* offerAndWait(runtime, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: pin threadA at 1s. t=2s: still pinned (1s < 2s).
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Arm gate for the t=3s probe (3s - 1s >= maxIdlePinMs 2s, so snapshot is expired).
+        yield* Ref.set(armed, true);
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(probeEntered);
+
+        // Activity arrives while the expired pending-work probe is in flight.
+        yield* offerAndWait(runtime, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: providerThreadA,
+        });
+        yield* Deferred.succeed(probeGate, undefined);
+        yield* flushEffects;
+
+        // Must NOT unload using the expired snapshot.
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Fresh pin starts at t=4s; threadA stays loaded at t=4s and t=5s, then unloads at t=6s.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a"]);
+        assert.isAtLeast(yield* Ref.get(probeCount), 5);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 2_000,
+            hasPendingBackgroundWorkForThread: () =>
+              Effect.gen(function* () {
+                yield* Ref.update(probeCount, (n) => n + 1);
+                if (yield* Ref.getAndSet(armed, false)) {
+                  yield* Deferred.succeed(probeEntered, undefined);
+                  yield* Deferred.await(probeGate);
+                }
+                return true;
+              }),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 does not restore a stale pin when activity arrives during a non-expired pending-work probe",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const armed = yield* Ref.make(false);
+      const probeEntered = yield* Deferred.make<void>();
+      const probeGate = yield* Deferred.make<void>();
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-nonexpired-probe-race",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-nonexpired-probe-race-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-nonexpired-probe-race-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runtimeB = yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+
+        yield* runMultiThreadTurn({
+          runtime,
+          threadId: threadA,
+          providerThread: providerThreadA,
+        });
+        // Keep a sibling turn busy so session-level idle release does not close the session.
+        yield* runMultiThreadTurn({
+          runtime: runtimeB,
+          threadId: threadB,
+          providerThread: providerThreadB,
+        });
+        yield* offerAndWait(runtime, queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThreadA.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-a",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+
+        // t=1s: pin threadA at 1s.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Arm gate for the t=2s probe (non-expired snapshot: pinnedSinceMs=1s, 2s - 1s < 3s).
+        yield* Ref.set(armed, true);
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(probeEntered);
+
+        // Activity arrives while probe is in flight; probe must NOT restore pinnedSinceMs=1s.
+        yield* offerAndWait(runtime, queue, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: providerThreadA,
+        });
+        yield* Deferred.succeed(probeGate, undefined);
+        yield* flushEffects;
+
+        // Fresh pin starts at t=3s; at t=4s (old expiry) and t=5s threadA must remain loaded.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // t=6s: 3s silent since t=3s -> unloads cleanly.
+        yield* TestClock.adjust("1 second");
+        yield* flushEffects;
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a"]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            maxIdlePinMs: 3_000,
+            hasPendingBackgroundWorkForThread: () =>
+              Effect.gen(function* () {
+                if (yield* Ref.getAndSet(armed, false)) {
+                  yield* Deferred.succeed(probeEntered, undefined);
+                  yield* Deferred.await(probeGate);
+                }
+                return true;
+              }),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
 );

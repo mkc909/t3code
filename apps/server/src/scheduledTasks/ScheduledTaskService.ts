@@ -77,6 +77,8 @@ const WEBHOOK_DEDUPE_DELIVERY_RETENTION = 20;
 const WEBHOOK_FILTERED_DELIVERY_RETENTION = 20;
 const WEBHOOK_DEDUPE_LOG_PER_MINUTE = 10;
 const WEBHOOK_FILTERED_LOG_PER_MINUTE = 10;
+const DISPATCH_SKIP_LOG_WINDOW_MS = 60_000;
+const DISPATCH_SKIP_LOG_MAX_KEYS = 256;
 const WEBHOOK_DELIVERY_LOG_BODY_LIMIT = 64 * 1024;
 const WEBHOOK_DELIVERY_LOG_PROMPT_LIMIT = 64 * 1024;
 const WEBHOOK_MAX_QUEUED_PER_TASK = 20;
@@ -424,6 +426,39 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
+    const dispatchSkipLogWindows = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
+    const takeDispatchSkipLogSlot = (
+      id: ScheduledTaskId,
+      reason: string,
+      nextRunAt: string | null,
+      nowMs: number,
+    ) => {
+      const logKey = `${id}\0${reason}\0${nextRunAt ?? ""}`;
+      return Ref.modify(
+        dispatchSkipLogWindows,
+        (windows): readonly [boolean, ReadonlyMap<string, number>] => {
+          const lastLoggedAt = windows.get(logKey);
+          if (lastLoggedAt !== undefined && nowMs - lastLoggedAt < DISPATCH_SKIP_LOG_WINDOW_MS) {
+            return [false, windows];
+          }
+          const next = new Map<string, number>();
+          for (const [entryKey, loggedAt] of windows) {
+            if (nowMs - loggedAt < DISPATCH_SKIP_LOG_WINDOW_MS) {
+              next.set(entryKey, loggedAt);
+            }
+          }
+          if (next.size >= DISPATCH_SKIP_LOG_MAX_KEYS && !next.has(logKey)) {
+            const oldestKey = next.keys().next().value;
+            if (oldestKey !== undefined) {
+              next.delete(oldestKey);
+            }
+          }
+          next.delete(logKey);
+          next.set(logKey, nowMs);
+          return [true, next];
+        },
+      );
+    };
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
@@ -744,6 +779,25 @@ export const layer = Layer.effect(
         if (trigger !== "scheduled") {
           return yield* taskError("Schedule task is already running.", { taskId: task.id });
         }
+        const skippedAt = yield* localNow;
+        if (
+          yield* takeDispatchSkipLogSlot(
+            task.id,
+            "already_reserved_active_run",
+            task.nextRunAt,
+            DateTime.toEpochMillis(skippedAt),
+          )
+        ) {
+          yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+            taskId: task.id,
+            threadId: task.threadId,
+            trigger,
+            reason: "already_reserved_active_run",
+            lastRunStatus: task.lastRunStatus,
+            lastRunAt: task.lastRunAt,
+            nextRunAt: task.nextRunAt,
+          });
+        }
         return { task, threadId: null };
       }
 
@@ -762,6 +816,24 @@ export const layer = Layer.effect(
           if (trigger !== "scheduled") {
             return yield* taskError("Schedule task not found.", { taskId: task.id });
           }
+          if (
+            yield* takeDispatchSkipLogSlot(
+              task.id,
+              "task_deleted_mid_poll",
+              task.nextRunAt,
+              DateTime.toEpochMillis(startedAt),
+            )
+          ) {
+            yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+              taskId: task.id,
+              threadId: task.threadId,
+              trigger,
+              reason: "task_deleted_mid_poll",
+              lastRunStatus: task.lastRunStatus,
+              lastRunAt: task.lastRunAt,
+              nextRunAt: task.nextRunAt,
+            });
+          }
           return { task, threadId: null };
         }
         if (
@@ -779,6 +851,31 @@ export const layer = Layer.effect(
             Option.isNone(parsedNextRunAt) ||
             DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
         ) {
+          const skipReason = !active.enabled
+            ? "task_disabled"
+            : active.nextRunAt === null
+              ? "missing_next_run_at"
+              : Option.isNone(parsedNextRunAt)
+                ? "invalid_next_run_at"
+                : "next_run_at_in_future";
+          if (
+            yield* takeDispatchSkipLogSlot(
+              active.id,
+              skipReason,
+              active.nextRunAt,
+              DateTime.toEpochMillis(startedAt),
+            )
+          ) {
+            yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+              taskId: active.id,
+              threadId: active.threadId,
+              trigger,
+              reason: skipReason,
+              lastRunStatus: active.lastRunStatus,
+              lastRunAt: active.lastRunAt,
+              nextRunAt: active.nextRunAt,
+            });
+          }
           return { task: active, threadId: null };
         }
         // Reject queued deliveries after pause, same-id recreation or trigger changes.
@@ -1277,6 +1374,17 @@ export const layer = Layer.effect(
             const next = new Map(windows);
             next.delete(id);
             return next;
+          }),
+          Ref.update(dispatchSkipLogWindows, (windows) => {
+            const prefix = `${id}\0`;
+            let next: Map<string, number> | undefined;
+            for (const entryKey of windows.keys()) {
+              if (entryKey.startsWith(prefix)) {
+                next ??= new Map(windows);
+                next.delete(entryKey);
+              }
+            }
+            return next ?? windows;
           }),
           Ref.update(webhookPermits, (permits) => {
             const next = new Map(permits);
