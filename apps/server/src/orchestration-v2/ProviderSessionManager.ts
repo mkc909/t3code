@@ -240,6 +240,7 @@ interface IdleThreadUnload {
   readonly generation: number;
   readonly fiber: Fiber.Fiber<void, never> | null;
   readonly pinnedSinceMs: number | null;
+  readonly activityGeneration: number;
 }
 
 type ProviderSessionEventSignal =
@@ -289,6 +290,98 @@ function sessionScopedRuntimeRequestThreadId(
     default:
       return undefined;
   }
+}
+
+interface ProviderEventActivityTarget {
+  readonly threadId?: ThreadId;
+  readonly providerThreadId?: ProviderThreadId;
+}
+
+function providerEventActivityTarget(
+  event: ProviderAdapter.ProviderAdapterV2Event,
+): ProviderEventActivityTarget | undefined {
+  switch (event.type) {
+    case "app_thread.created":
+      return { threadId: event.appThread.id };
+    case "provider_thread.updated":
+      return event.providerThread.appThreadId === null
+        ? { providerThreadId: event.providerThread.id }
+        : {
+            threadId: event.providerThread.appThreadId,
+            providerThreadId: event.providerThread.id,
+          };
+    case "provider_turn.updated":
+      return event.threadId === undefined
+        ? { providerThreadId: event.providerTurn.providerThreadId }
+        : {
+            threadId: event.threadId,
+            providerThreadId: event.providerTurn.providerThreadId,
+          };
+    case "node.updated":
+      return event.node.providerThreadId === null
+        ? { threadId: event.node.threadId }
+        : {
+            threadId: event.node.threadId,
+            providerThreadId: event.node.providerThreadId,
+          };
+    case "subagent.updated":
+      return event.subagent.providerThreadId === null
+        ? { threadId: event.subagent.threadId }
+        : {
+            threadId: event.subagent.threadId,
+            providerThreadId: event.subagent.providerThreadId,
+          };
+    case "message.updated":
+      return { threadId: event.message.threadId };
+    case "turn_item.updated":
+      return event.turnItem.providerThreadId === null ||
+        event.turnItem.providerThreadId === undefined
+        ? { threadId: event.turnItem.threadId }
+        : {
+            threadId: event.turnItem.threadId,
+            providerThreadId: event.turnItem.providerThreadId,
+          };
+    case "runtime_request.updated":
+      return event.threadId === undefined ? undefined : { threadId: event.threadId };
+    case "plan.updated":
+      return { threadId: event.plan.threadId };
+    case "command_output.delta":
+      return { threadId: event.threadId };
+    case "provider_session.updated":
+    case "background_work.updated":
+    case "turn.terminal":
+      return undefined;
+  }
+}
+
+function renewThreadIdlePin(
+  idleThreadUnloads: ReadonlyMap<ThreadId, IdleThreadUnload>,
+  target: ProviderEventActivityTarget,
+): ReadonlyMap<ThreadId, IdleThreadUnload> {
+  if (idleThreadUnloads.size === 0) return idleThreadUnloads;
+  let matchedThreadId: ThreadId | undefined;
+  if (target.threadId !== undefined) {
+    if (idleThreadUnloads.has(target.threadId)) {
+      matchedThreadId = target.threadId;
+    }
+  } else if (target.providerThreadId !== undefined) {
+    for (const [threadId, pending] of idleThreadUnloads) {
+      if (pending.providerThread.id === target.providerThreadId) {
+        matchedThreadId = threadId;
+        break;
+      }
+    }
+  }
+  if (matchedThreadId === undefined) return idleThreadUnloads;
+  const pending = idleThreadUnloads.get(matchedThreadId);
+  if (pending === undefined) return idleThreadUnloads;
+  const next = new Map(idleThreadUnloads);
+  next.set(matchedThreadId, {
+    ...pending,
+    pinnedSinceMs: null,
+    activityGeneration: pending.activityGeneration + 1,
+  });
+  return next;
 }
 
 function providerThreadRuntimeKey(
@@ -1209,12 +1302,38 @@ export const layerWithOptions = (
       // provider event, so keep it untraced.
       const scheduleIdleReleaseInternal = Effect.fnUntraced(function* (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: {
+          readonly providerActivity?: boolean;
+          readonly activityTarget?: ProviderEventActivityTarget;
+        },
       ) {
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
         const entry = current.get(key);
-        if (entry === undefined || entry.busyTurns.size > 0) {
+        if (entry === undefined) {
+          return;
+        }
+        if (entry.busyTurns.size > 0) {
+          if (
+            options?.providerActivity === true &&
+            options.activityTarget !== undefined &&
+            entry.idleThreadUnloads.size > 0
+          ) {
+            const target = options.activityTarget;
+            yield* Ref.update(sessions, (latest) => {
+              const latestEntry = latest.get(key);
+              if (latestEntry === undefined) {
+                return latest;
+              }
+              const idleThreadUnloads = renewThreadIdlePin(latestEntry.idleThreadUnloads, target);
+              if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
+                return latest;
+              }
+              const updated = new Map(latest);
+              updated.set(key, { ...latestEntry, idleThreadUnloads });
+              return updated;
+            });
+          }
           return;
         }
 
@@ -1226,22 +1345,20 @@ export const layerWithOptions = (
         );
         yield* Ref.update(sessions, (latest) => {
           const latestEntry = latest.get(key);
-          if (latestEntry === undefined || latestEntry.busyTurns.size > 0) {
+          if (latestEntry === undefined) {
             return latest;
           }
-          let idleThreadUnloads = latestEntry.idleThreadUnloads;
-          if (options?.providerActivity === true && idleThreadUnloads.size > 0) {
-            const next = new Map(idleThreadUnloads);
-            let changed = false;
-            for (const [threadId, pending] of idleThreadUnloads) {
-              if (pending.pinnedSinceMs !== null) {
-                next.set(threadId, { ...pending, pinnedSinceMs: null });
-                changed = true;
-              }
+          const idleThreadUnloads =
+            options?.providerActivity === true && options.activityTarget !== undefined
+              ? renewThreadIdlePin(latestEntry.idleThreadUnloads, options.activityTarget)
+              : latestEntry.idleThreadUnloads;
+          if (latestEntry.busyTurns.size > 0) {
+            if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
+              return latest;
             }
-            if (changed) {
-              idleThreadUnloads = next;
-            }
+            const updated = new Map(latest);
+            updated.set(key, { ...latestEntry, idleThreadUnloads });
+            return updated;
           }
           const updated = new Map(latest);
           updated.set(key, {
@@ -1260,7 +1377,10 @@ export const layerWithOptions = (
 
       const touchActivity = (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: {
+          readonly providerActivity?: boolean;
+          readonly activityTarget?: ProviderEventActivityTarget;
+        },
       ) =>
         withActivityError(
           providerSessionId,
@@ -1550,6 +1670,7 @@ export const layerWithOptions = (
               generation: (current?.generation ?? 0) + 1,
               fiber: null,
               pinnedSinceMs: null,
+              activityGeneration: 0,
             }),
           );
           yield* cancelIdleFiber(previous?.fiber ?? null);
@@ -1620,31 +1741,42 @@ export const layerWithOptions = (
                     input.providerSessionId,
                     input.threadId,
                     (current) =>
-                      current?.generation === input.generation
+                      current?.generation === input.generation &&
+                      current.activityGeneration === pending.activityGeneration
                         ? { ...current, pinnedSinceMs }
                         : current,
                   );
                   if (previous?.generation !== input.generation) {
                     return "skipped" as const;
                   }
-                  yield* Effect.logInfo("orchestration-v2.driver-session.idle-thread-unload-deferred", {
-                    providerSessionId: input.providerSessionId,
-                    threadId: input.threadId,
-                    pinnedForMs: now - pinnedSinceMs,
-                  });
+                  if (previous.activityGeneration !== pending.activityGeneration) {
+                    return "deferred" as const;
+                  }
+                  yield* Effect.logInfo(
+                    "orchestration-v2.driver-session.idle-thread-unload-deferred",
+                    {
+                      providerSessionId: input.providerSessionId,
+                      threadId: input.threadId,
+                      pinnedForMs: now - pinnedSinceMs,
+                    },
+                  );
                   return "deferred" as const;
                 }
                 pinExpiredForMs = now - pinnedSinceMs;
               }
-              const unloading = yield* Ref.modify(sessions, (current) => {
+              const unloadDecision = yield* Ref.modify(sessions, (current) => {
                 const latest = current.get(key);
+                const latestPending = latest?.idleThreadUnloads.get(input.threadId);
                 if (
                   latest?.runtime !== entry.runtime ||
-                  latest.idleThreadUnloads.get(input.threadId)?.generation !== input.generation ||
+                  latestPending?.generation !== input.generation ||
                   !latest.attachedThreadIds.has(input.threadId) ||
                   hasBusyTurn(latest, pending.providerThread.id)
                 ) {
-                  return [false, current] as const;
+                  return ["skipped" as const, current] as const;
+                }
+                if (latestPending.activityGeneration !== pending.activityGeneration) {
+                  return ["deferred" as const, current] as const;
                 }
                 const loadedProviderThreadKeyByThread = new Map(
                   latest.loadedProviderThreadKeyByThread,
@@ -1658,9 +1790,9 @@ export const layerWithOptions = (
                   loadedProviderThreadKeyByThread,
                   idleThreadUnloads,
                 });
-                return [true, updated] as const;
+                return ["unloading" as const, updated] as const;
               });
-              if (!unloading) return "skipped" as const;
+              if (unloadDecision !== "unloading") return unloadDecision;
               if (pinExpiredForMs !== null) {
                 yield* Effect.logWarning("orchestration-v2.driver-session.idle-thread-unload-pin-expired", {
                   providerSessionId: input.providerSessionId,
@@ -2018,6 +2150,7 @@ export const layerWithOptions = (
             ) {
               stoppedByProvider = true;
             }
+            const activityTarget = providerEventActivityTarget(event);
             return observeActivity(
               entry.runtime.providerSessionId,
               event.type === "turn.terminal"
@@ -2026,7 +2159,10 @@ export const layerWithOptions = (
                     event.providerThreadId,
                     event.runOrdinal,
                   )
-                : touchActivity(entry.runtime.providerSessionId, { providerActivity: true }),
+                : touchActivity(entry.runtime.providerSessionId, {
+                    providerActivity: true,
+                    ...(activityTarget === undefined ? {} : { activityTarget }),
+                  }),
             ).pipe(
               Effect.andThen(
                 event.type === "provider_session.updated"
