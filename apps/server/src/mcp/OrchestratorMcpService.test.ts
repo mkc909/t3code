@@ -5496,6 +5496,22 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.include(denied.message, "deny-model-x");
           assert.equal(commands.length, 1);
 
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "3",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-unrelated",
+                  effect: "deny",
+                  reason: "Unrelated model is blocked.",
+                  modelPatterns: ["unrelated-model"],
+                },
+              ],
+            },
+          });
           const aliasAllowed = yield* service.delegateTask(scope, {
             task: "Non-slug alias spelling must be preserved when dispatched.",
             target: yield* decodeTarget({ model: "y-alias", options: { optY: true } }),
