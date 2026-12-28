@@ -1,15 +1,18 @@
 import {
+  DEFAULT_MODEL_BY_PROVIDER,
+  defaultInstanceIdForDriver,
   OrchestratorMcpFailure,
   type OrchestrationPrelaunchPolicy,
   type OrchestrationPrelaunchPolicyRule,
   type OrchestrationPrelaunchRuleEffect,
   type OrchestrationPrelaunchTaskRole,
   type ProjectId,
-  type ProviderDriverKind,
+  ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 
 export interface PrelaunchPolicyTarget {
   readonly driverKind?: ProviderDriverKind | undefined;
@@ -27,6 +30,7 @@ export interface PrelaunchPolicyAllowed {
   readonly policyId?: string | undefined;
   readonly policyVersion?: string | undefined;
   readonly staleWarning?: true;
+  readonly expiresAt?: string | undefined;
 }
 
 export interface PrelaunchPolicyStaleDenial {
@@ -137,7 +141,22 @@ export function collectModelCandidates(
   return out;
 }
 
-function findAdvertisedProviderModel(provider: ServerProvider | undefined, model: string) {
+type ProviderModelSummary = {
+  readonly slug: string;
+  readonly name: string;
+  readonly aliases?: ReadonlyArray<string> | undefined;
+  readonly capabilities?: ServerProvider["models"][number]["capabilities"];
+};
+
+export type PrelaunchPolicyProviderSummary = {
+  readonly driver: ProviderDriverKind;
+  readonly models: ReadonlyArray<ProviderModelSummary>;
+};
+
+function findAdvertisedProviderModel(
+  provider: PrelaunchPolicyProviderSummary | undefined,
+  model: string,
+) {
   if (provider === undefined) return undefined;
   return (
     provider.models.find((candidate) => candidate.slug === model) ??
@@ -147,8 +166,27 @@ function findAdvertisedProviderModel(provider: ServerProvider | undefined, model
   );
 }
 
+/**
+ * Mirrors AntigravityAcpSupport.ts legacy prefix-family matching: match the
+ * longest advertised slug where `model` starts with `${slug}-`, even when no
+ * reasoning option descriptor exists or `model` itself is advertised.
+ */
+function findLegacyAntigravityBaseModel(
+  provider: PrelaunchPolicyProviderSummary | undefined,
+  model: string,
+) {
+  if (provider?.driver !== "antigravity") return undefined;
+  const lowerModel = model.toLowerCase();
+  return provider.models
+    .filter((candidate) => lowerModel.startsWith(`${candidate.slug.toLowerCase()}-`))
+    .toSorted((left, right) => right.slug.length - left.slug.length)[0];
+}
+
 /** Extracts base family slug when a model id carries a reasoning option suffix. */
-function findSuffixedBaseModel(provider: ServerProvider | undefined, model: string) {
+function findSuffixedBaseModel(
+  provider: PrelaunchPolicyProviderSummary | undefined,
+  model: string,
+) {
   if (provider === undefined) return undefined;
   const separator = model.lastIndexOf("-");
   if (separator <= 0) return undefined;
@@ -166,43 +204,64 @@ function findSuffixedBaseModel(provider: ServerProvider | undefined, model: stri
 }
 
 export function collectProviderModelAliases(input: {
-  readonly provider: ServerProvider | undefined;
+  readonly provider: PrelaunchPolicyProviderSummary | undefined;
   readonly model: string;
   readonly extraValues?: ReadonlyArray<string | undefined>;
 }): ReadonlyArray<string> {
-  const advertised = findAdvertisedProviderModel(input.provider, input.model);
-  const suffixedBase =
-    advertised === undefined ? findSuffixedBaseModel(input.provider, input.model) : undefined;
-  return collectModelCandidates(
-    input.model,
-    ...(input.extraValues ?? []),
-    advertised?.slug,
-    advertised?.name,
-    ...(advertised?.aliases ?? []),
-    suffixedBase?.slug,
-    suffixedBase?.name,
-    ...(suffixedBase?.aliases ?? []),
-  );
+  const seeds = collectModelCandidates(input.model, ...(input.extraValues ?? []));
+  const extras: Array<string | undefined> = [];
+  for (const seed of seeds) {
+    const advertised = findAdvertisedProviderModel(input.provider, seed);
+    if (advertised !== undefined) {
+      extras.push(advertised.slug, advertised.name, ...(advertised.aliases ?? []));
+    }
+    const legacyAntigravityBase = findLegacyAntigravityBaseModel(input.provider, seed);
+    if (legacyAntigravityBase !== undefined) {
+      extras.push(
+        legacyAntigravityBase.slug,
+        legacyAntigravityBase.name,
+        ...(legacyAntigravityBase.aliases ?? []),
+      );
+    }
+    if (advertised === undefined) {
+      const suffixedBase = findSuffixedBaseModel(input.provider, seed);
+      if (suffixedBase !== undefined) {
+        extras.push(suffixedBase.slug, suffixedBase.name, ...(suffixedBase.aliases ?? []));
+      }
+    }
+  }
+  return collectModelCandidates(...seeds, ...extras);
+}
+
+function defaultDriverForInstanceId(
+  instanceId: ProviderInstanceId,
+): ProviderDriverKind | undefined {
+  for (const key of Object.keys(DEFAULT_MODEL_BY_PROVIDER)) {
+    const driver = ProviderDriverKind.make(key);
+    if (defaultInstanceIdForDriver(driver) === instanceId) {
+      return driver;
+    }
+  }
+  return undefined;
 }
 
 export function resolveProviderDriverKind(
-  provider: ServerProvider | undefined,
+  provider: Pick<ServerProvider, "driver"> | undefined,
   settings: Pick<ServerSettings, "providerInstances">,
   instanceId: ProviderInstanceId,
 ): ProviderDriverKind | undefined {
-  return provider?.driver ?? settings.providerInstances[instanceId]?.driver;
+  return (
+    provider?.driver ??
+    settings.providerInstances[instanceId]?.driver ??
+    defaultDriverForInstanceId(instanceId)
+  );
 }
 
-function matchesRuleSubject(
+function matchesNonDriverRuleSubject(
   rule: OrchestrationPrelaunchPolicyRule,
   target: PrelaunchPolicyTarget,
   candidates: ReadonlyArray<string>,
 ): boolean {
-  if (hasItems(rule.drivers)) {
-    if (target.driverKind === undefined || !rule.drivers!.includes(target.driverKind)) {
-      return false;
-    }
-  }
   if (hasItems(rule.providerInstanceIds)) {
     if (!rule.providerInstanceIds!.includes(target.providerInstanceId)) {
       return false;
@@ -295,12 +354,45 @@ export function evaluatePrelaunchPolicy(input: {
     }
 
     evaluatedRuleCount += 1;
-    if (!matchesRuleSubject(rule, target, candidates)) {
+    if (!matchesNonDriverRuleSubject(rule, target, candidates)) {
       continue;
     }
 
     const matchesProject = matchesRuleProjectScope(rule, target.projectId);
     const matchesRole = matchesRuleRoleScope(rule, target.role);
+
+    if (hasItems(rule.drivers) && target.driverKind === undefined) {
+      if (rule.effect === "deny") {
+        if (matchesProject && matchesRole) {
+          return {
+            allowed: false,
+            kind: "owner_policy_denied",
+            ...meta,
+            ruleId: rule.id,
+            effect: "deny",
+            ...(approvalRef === undefined ? {} : { approvalRef }),
+            reason: `Driver could not be resolved to verify driver-scoped policy rule: ${rule.reason}`,
+          };
+        }
+        continue;
+      }
+      if (!matchesProject || !matchesRole) {
+        return {
+          allowed: false,
+          kind: "owner_policy_denied",
+          ...meta,
+          ruleId: rule.id,
+          effect: "allow_only",
+          ...(approvalRef === undefined ? {} : { approvalRef }),
+          reason: `Driver could not be resolved to verify driver-scoped allow_only policy rule: ${rule.reason}`,
+        };
+      }
+      continue;
+    }
+
+    if (hasItems(rule.drivers) && !rule.drivers!.includes(target.driverKind!)) {
+      continue;
+    }
 
     if (rule.effect === "deny") {
       if (matchesProject && matchesRole) {
@@ -335,7 +427,12 @@ export function evaluatePrelaunchPolicy(input: {
     active: true,
     evaluatedRuleCount,
     ...meta,
-    ...(staleWarning ? { staleWarning: true } : {}),
+    ...(staleWarning
+      ? {
+          staleWarning: true,
+          ...(policy.expiresAt === undefined ? {} : { expiresAt: policy.expiresAt }),
+        }
+      : {}),
   };
 }
 
@@ -357,6 +454,74 @@ export function evaluateSeatPrelaunchPolicy(input: {
     },
     nowMs: input.nowMs,
     target: input.target,
+  });
+}
+
+/** Evaluates only rules without modelPatterns or roles so scoped rules do not hide a seat. */
+export function evaluateCatalogSeatPrelaunchPolicy(input: {
+  readonly policy: OrchestrationPrelaunchPolicy;
+  readonly nowMs: number;
+  readonly target: {
+    readonly driverKind?: ProviderDriverKind | undefined;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly projectId?: ProjectId | undefined;
+  };
+}): PrelaunchPolicyDecision {
+  return evaluatePrelaunchPolicy({
+    policy: {
+      ...input.policy,
+      rules: input.policy.rules.filter(
+        (rule) => !hasItems(rule.modelPatterns) && !hasItems(rule.roles),
+      ),
+    },
+    nowMs: input.nowMs,
+    target: input.target,
+  });
+}
+
+export function stalePolicyWarningDecision(
+  policy: OrchestrationPrelaunchPolicy,
+  nowMs: number,
+): PrelaunchPolicyAllowed | undefined {
+  if (!policy.enabled || policy.onExpired !== "warn_only" || policy.expiresAt === undefined) {
+    return undefined;
+  }
+  const parsedExpiresAt = Date.parse(policy.expiresAt);
+  if (Number.isFinite(parsedExpiresAt) && nowMs <= parsedExpiresAt) {
+    return undefined;
+  }
+  return {
+    allowed: true,
+    active: true,
+    evaluatedRuleCount: 0,
+    ...policyMeta(policy),
+    staleWarning: true,
+    expiresAt: policy.expiresAt,
+  };
+}
+
+export function logPrelaunchPolicyWarningIfStale(
+  decision: PrelaunchPolicyDecision,
+  context?: {
+    readonly surface?: string | undefined;
+    readonly providerInstanceId?: ProviderInstanceId | undefined;
+    readonly model?: string | undefined;
+    readonly projectId?: ProjectId | undefined;
+  },
+): Effect.Effect<void> {
+  if (!decision.allowed || decision.staleWarning !== true) {
+    return Effect.void;
+  }
+  return Effect.logWarning("orchestration-prelaunch-policy.stale", {
+    ...(decision.policyId === undefined ? {} : { policyId: decision.policyId }),
+    ...(decision.policyVersion === undefined ? {} : { policyVersion: decision.policyVersion }),
+    ...(decision.expiresAt === undefined ? {} : { expiresAt: decision.expiresAt }),
+    ...(context?.surface === undefined ? {} : { surface: context.surface }),
+    ...(context?.providerInstanceId === undefined
+      ? {}
+      : { providerInstanceId: context.providerInstanceId }),
+    ...(context?.model === undefined ? {} : { model: context.model }),
+    ...(context?.projectId === undefined ? {} : { projectId: context.projectId }),
   });
 }
 

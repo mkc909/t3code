@@ -125,15 +125,18 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
-  collectModelCandidates,
   collectProviderModelAliases,
   evaluateCatalogModelPrelaunchPolicy,
+  evaluateCatalogSeatPrelaunchPolicy,
   evaluatePrelaunchPolicy,
   evaluateSeatPrelaunchPolicy,
   formatAllModelsBlockedConstraint,
   formatPrelaunchPolicyDenial,
+  logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
   resolveProviderDriverKind,
+  stalePolicyWarningDecision,
+  type PrelaunchPolicyDecision,
   type PrelaunchPolicyDenial,
 } from "./OrchestrationPrelaunchPolicy.ts";
 import {
@@ -2005,14 +2008,11 @@ const make = Effect.gen(function* () {
           driverKind: provider.driver,
           providerInstanceId: provider.instanceId,
           model,
-          modelAliases: collectModelCandidates(
-            requestedModel,
+          modelAliases: collectProviderModelAliases({
+            provider,
             model,
-            antigravityTarget?.model,
-            advertised?.slug,
-            advertised?.name,
-            ...(advertised?.aliases ?? []),
-          ),
+            extraValues: [requestedModel, antigravityTarget?.model],
+          }),
           role: input.role,
           projectId: input.parent.thread.projectId,
         },
@@ -2020,6 +2020,12 @@ const make = Effect.gen(function* () {
       if (!decision.allowed) {
         return yield* prelaunchPolicyFailure(decision);
       }
+      yield* logPrelaunchPolicyWarningIfStale(decision, {
+        surface: "resolve_target",
+        providerInstanceId: provider.instanceId,
+        model,
+        projectId: input.parent.thread.projectId,
+      });
     }
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -2689,7 +2695,6 @@ const make = Effect.gen(function* () {
       };
       // A replayed key rewrites the task it created, which its user may since have raised or
       // rebound: that is an edit of the task as it now stands.
-      let isReplayedScheduledTask = false;
       if (commandId !== undefined) {
         const replayedId = ScheduledTaskService.scheduledTaskIdForCommand(commandId);
         const { tasks } = yield* scheduledTasks
@@ -2701,36 +2706,40 @@ const make = Effect.gen(function* () {
           );
         const replayed = tasks.find((candidate) => candidate.id === replayedId);
         if (replayed !== undefined) {
-          isReplayedScheduledTask = true;
           yield* requireScheduledTaskWithinLimits(replayed, limits);
         }
       }
-      if (!isReplayedScheduledTask) {
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
-        );
-        const providers = yield* loadProviders;
-        const provider = providers.find(
-          (candidate) => candidate.instanceId === modelSelection.instanceId,
-        );
-        const decision = evaluatePrelaunchPolicy({
-          policy: settings.orchestrationPrelaunchPolicy,
-          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
-          target: {
-            driverKind: resolveProviderDriverKind(provider, settings, modelSelection.instanceId),
-            providerInstanceId: modelSelection.instanceId,
+      // Upsert rewrites projectId, threadId, modelSelection, and enabled on replay, so always check policy.
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+      );
+      const providers = yield* loadProviders;
+      const provider = providers.find(
+        (candidate) => candidate.instanceId === modelSelection.instanceId,
+      );
+      const decision = evaluatePrelaunchPolicy({
+        policy: settings.orchestrationPrelaunchPolicy,
+        nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+        target: {
+          driverKind: resolveProviderDriverKind(provider, settings, modelSelection.instanceId),
+          providerInstanceId: modelSelection.instanceId,
+          model: modelSelection.model,
+          modelAliases: collectProviderModelAliases({
+            provider,
             model: modelSelection.model,
-            modelAliases: collectProviderModelAliases({
-              provider,
-              model: modelSelection.model,
-            }),
-            projectId,
-          },
-        });
-        if (!decision.allowed) {
-          return yield* prelaunchPolicyFailure(decision);
-        }
+          }),
+          projectId,
+        },
+      });
+      if (!decision.allowed) {
+        return yield* prelaunchPolicyFailure(decision);
       }
+      yield* logPrelaunchPolicyWarningIfStale(decision, {
+        surface: "schedule_task",
+        providerInstanceId: modelSelection.instanceId,
+        model: modelSelection.model,
+        projectId,
+      });
       const { task } = yield* scheduledTasks
         .upsert(upsertInput)
         .pipe(
@@ -3059,6 +3068,112 @@ const make = Effect.gen(function* () {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      let staleWarningDecision: PrelaunchPolicyDecision | undefined = stalePolicyWarningDecision(
+        prelaunchPolicy,
+        nowMs,
+      );
+      const capabilityProviders = providers.map((provider) => {
+        // Snapshots list instances any project enables; delegate_task checks the caller's project.
+        const enabledForCaller =
+          parent === undefined ||
+          resolveProjectProviderInstanceEnabled(
+            settings,
+            parent.thread.projectId,
+            provider.instanceId,
+          );
+        const baseConstraints = providerConstraints(
+          enabledForCaller ? provider : { ...provider, enabled: false },
+          orchestrationCapableInstanceIds.has(provider.instanceId),
+        );
+        const constraints = [...baseConstraints];
+        const seatDecision = evaluateCatalogSeatPrelaunchPolicy({
+          policy: prelaunchPolicy,
+          nowMs,
+          target: {
+            driverKind: provider.driver,
+            providerInstanceId: provider.instanceId,
+            projectId: parent?.thread.projectId,
+          },
+        });
+        if (
+          staleWarningDecision === undefined &&
+          seatDecision.allowed &&
+          seatDecision.staleWarning === true
+        ) {
+          staleWarningDecision = seatDecision;
+        }
+        if (!seatDecision.allowed) {
+          constraints.push(formatPrelaunchPolicyDenial(seatDecision));
+        }
+        const policyAllowedModels = provider.models.filter(
+          (model) =>
+            evaluateCatalogModelPrelaunchPolicy({
+              policy: prelaunchPolicy,
+              nowMs,
+              target: {
+                driverKind: provider.driver,
+                providerInstanceId: provider.instanceId,
+                model: model.slug,
+                modelAliases: collectProviderModelAliases({
+                  provider,
+                  model: model.slug,
+                }),
+                projectId: parent?.thread.projectId,
+              },
+            }).allowed,
+        );
+        if (
+          provider.models.length > 0 &&
+          policyAllowedModels.length === 0 &&
+          seatDecision.allowed
+        ) {
+          constraints.push(formatAllModelsBlockedConstraint(prelaunchPolicy));
+        }
+        const { listed, omitted } = listCapabilityModels({
+          provider:
+            policyAllowedModels.length === provider.models.length
+              ? provider
+              : { ...provider, models: policyAllowedModels },
+          preferences: settings.providerModelPreferences?.[provider.instanceId],
+          searchTerms,
+          isPinned: (model) =>
+            model.isCustom ||
+            (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
+            (settings.favorites ?? []).some(
+              (favorite) =>
+                favorite.provider === provider.instanceId && favorite.model === model.slug,
+            ),
+        });
+        return {
+          providerInstanceId: provider.instanceId,
+          driverKind: provider.driver,
+          displayName: provider.displayName ?? null,
+          models: listed.map((model) => {
+            const options = model.capabilities?.optionDescriptors ?? [];
+            return {
+              id: model.slug,
+              ...(model.name.toLowerCase() === model.slug.toLowerCase()
+                ? {}
+                : { label: model.name }),
+              ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+            };
+          }),
+          ...(omitted === 0 ? {} : { omittedModels: omitted }),
+          ...(provider.supportedRuntimeModes === undefined ||
+          provider.supportedRuntimeModes.length === 0
+            ? {}
+            : { runtimeModes: [...provider.supportedRuntimeModes] }),
+          canRunChildTask: constraints.length === 0,
+          canRunCrossProviderChildTask: constraints.length === 0,
+          constraints: [...constraints],
+        };
+      });
+      if (staleWarningDecision !== undefined) {
+        yield* logPrelaunchPolicyWarningIfStale(staleWarningDecision, {
+          surface: "orchestrator_capabilities",
+          projectId: parent?.thread.projectId,
+        });
+      }
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
@@ -3073,96 +3188,7 @@ const make = Effect.gen(function* () {
           ) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
-        providers: providers.map((provider) => {
-          // Snapshots list instances any project enables; delegate_task checks the caller's project.
-          const enabledForCaller =
-            parent === undefined ||
-            resolveProjectProviderInstanceEnabled(
-              settings,
-              parent.thread.projectId,
-              provider.instanceId,
-            );
-          const baseConstraints = providerConstraints(
-            enabledForCaller ? provider : { ...provider, enabled: false },
-            orchestrationCapableInstanceIds.has(provider.instanceId),
-          );
-          const constraints = [...baseConstraints];
-          const seatDecision = evaluateSeatPrelaunchPolicy({
-            policy: prelaunchPolicy,
-            nowMs,
-            target: {
-              driverKind: provider.driver,
-              providerInstanceId: provider.instanceId,
-              projectId: parent?.thread.projectId,
-            },
-          });
-          if (!seatDecision.allowed) {
-            constraints.push(formatPrelaunchPolicyDenial(seatDecision));
-          }
-          const policyAllowedModels = provider.models.filter(
-            (model) =>
-              evaluateCatalogModelPrelaunchPolicy({
-                policy: prelaunchPolicy,
-                nowMs,
-                target: {
-                  driverKind: provider.driver,
-                  providerInstanceId: provider.instanceId,
-                  model: model.slug,
-                  modelAliases: collectModelCandidates(
-                    model.slug,
-                    model.name,
-                    ...(model.aliases ?? []),
-                  ),
-                  projectId: parent?.thread.projectId,
-                },
-              }).allowed,
-          );
-          if (
-            provider.models.length > 0 &&
-            policyAllowedModels.length === 0 &&
-            seatDecision.allowed
-          ) {
-            constraints.push(formatAllModelsBlockedConstraint(prelaunchPolicy));
-          }
-          const { listed, omitted } = listCapabilityModels({
-            provider:
-              policyAllowedModels.length === provider.models.length
-                ? provider
-                : { ...provider, models: policyAllowedModels },
-            preferences: settings.providerModelPreferences?.[provider.instanceId],
-            searchTerms,
-            isPinned: (model) =>
-              model.isCustom ||
-              (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
-              (settings.favorites ?? []).some(
-                (favorite) =>
-                  favorite.provider === provider.instanceId && favorite.model === model.slug,
-              ),
-          });
-          return {
-            providerInstanceId: provider.instanceId,
-            driverKind: provider.driver,
-            displayName: provider.displayName ?? null,
-            models: listed.map((model) => {
-              const options = model.capabilities?.optionDescriptors ?? [];
-              return {
-                id: model.slug,
-                ...(model.name.toLowerCase() === model.slug.toLowerCase()
-                  ? {}
-                  : { label: model.name }),
-                ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
-              };
-            }),
-            ...(omitted === 0 ? {} : { omittedModels: omitted }),
-            ...(provider.supportedRuntimeModes === undefined ||
-            provider.supportedRuntimeModes.length === 0
-              ? {}
-              : { runtimeModes: [...provider.supportedRuntimeModes] }),
-            canRunChildTask: constraints.length === 0,
-            canRunCrossProviderChildTask: constraints.length === 0,
-            constraints: [...constraints],
-          };
-        }),
+        providers: capabilityProviders,
         features: {
           appOwnedSubagents: true,
           asyncPolling: true,
@@ -3703,6 +3729,52 @@ const make = Effect.gen(function* () {
                 initialMessage !== undefined &&
                 !created.storedEvents.some(({ event }) => event.type === "run.created")
               ) {
+                const dispatchCommandId = stableCommandId({
+                  scope,
+                  requestKey: key,
+                  operation: "dispatch-thread",
+                  index,
+                });
+                const isRetryOfAcceptedMessage =
+                  yield* threadManagement.hasReceipt(dispatchCommandId);
+                if (!isRetryOfAcceptedMessage) {
+                  const settings = yield* serverSettings.getSettings.pipe(
+                    Effect.mapError(() =>
+                      failure("orchestration_error", "Unable to read server settings."),
+                    ),
+                  );
+                  const dispatchProviders = yield* loadProviders;
+                  const dispatchProvider = dispatchProviders.find(
+                    (candidate) => candidate.instanceId === resolvedModelSelection.instanceId,
+                  );
+                  const decision = evaluatePrelaunchPolicy({
+                    policy: settings.orchestrationPrelaunchPolicy,
+                    nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+                    target: {
+                      driverKind: resolveProviderDriverKind(
+                        dispatchProvider,
+                        settings,
+                        resolvedModelSelection.instanceId,
+                      ),
+                      providerInstanceId: resolvedModelSelection.instanceId,
+                      model: resolvedModelSelection.model,
+                      modelAliases: collectProviderModelAliases({
+                        provider: dispatchProvider,
+                        model: resolvedModelSelection.model,
+                      }),
+                      projectId: parent.thread.projectId,
+                    },
+                  });
+                  if (!decision.allowed) {
+                    return yield* prelaunchPolicyFailure(decision);
+                  }
+                  yield* logPrelaunchPolicyWarningIfStale(decision, {
+                    surface: "create_threads",
+                    providerInstanceId: resolvedModelSelection.instanceId,
+                    model: resolvedModelSelection.model,
+                    projectId: parent.thread.projectId,
+                  });
+                }
                 const currentParent = (yield* loadThreadRecords(scope.thread.threadId, [])).thread;
                 const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
                 yield* threadManagement
@@ -3711,12 +3783,7 @@ const make = Effect.gen(function* () {
                     type: "message.dispatch",
                     createdBy: "agent",
                     creationSource: "mcp",
-                    commandId: stableCommandId({
-                      scope,
-                      requestKey: key,
-                      operation: "dispatch-thread",
-                      index,
-                    }),
+                    commandId: dispatchCommandId,
                     threadId,
                     modelSelection: resolvedModelSelection,
                     dispatchMode: { type: "start_immediately" },

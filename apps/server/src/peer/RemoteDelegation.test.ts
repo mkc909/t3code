@@ -107,6 +107,7 @@ interface BoxThread {
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
+  readonly delegatedRole: Ref.Ref<string | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
   /** The first message the thread there was launched with. */
@@ -167,6 +168,7 @@ const makeBoxThread = Effect.gen(function* () {
       null,
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
+    delegatedRole: yield* Ref.make<string | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
     message: yield* Ref.make<string | null>(null),
     status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
@@ -295,6 +297,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
     });
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
+    hasReceipt: () => Effect.succeed(false),
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
     getRunCount: (threadId) =>
@@ -704,6 +707,12 @@ const makeLaptop = (
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              ServerSettings.ServerSettingsService,
+              Context.get(linking, ServerSettings.ServerSettingsService),
+            ),
+          ),
           Layer.provide(
             Layer.effect(
               ThreadManagement.ThreadManagementService,
@@ -2852,4 +2861,100 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation enforces local prelaunch policy before forwarding and forwards task role to peer",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        yield* b.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "box-role-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "box-review-only",
+                effect: "allow_only",
+                reason: "Peer requires review role.",
+                drivers: [ProviderDriverKind.make("claudeAgent")],
+                roles: ["review"],
+              },
+            ],
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // Local denial stops remote delegation before forwarding to peer.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "local-remote-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-remote-impl",
+                effect: "deny",
+                reason: "Local policy blocks implementation role.",
+                roles: ["implementation"],
+              },
+            ],
+          },
+        });
+        const locallyDenied = yield* a.call("delegate_task", {
+          task: "Blocked locally.",
+          role: "implementation",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(locallyDenied.isError).toBe(true);
+        expect(JSON.stringify(locallyDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(locallyDenied.content)).toContain("deny-remote-impl");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Allowed locally, peer receives delegatedRole: "review" and permits it.
+        const allowed = yield* a.call("delegate_task", {
+          task: "Allowed review.",
+          role: "review",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+
+        // Locally allowed role ("design") is rejected by peer's role-scoped policy via delegatedRole.
+        const peerDenied = yield* a.call("delegate_task", {
+          task: "Denied by peer role rule.",
+          role: "design",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(peerDenied.isError, JSON.stringify(peerDenied)).toBe(true);
+        expect(JSON.stringify(peerDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(peerDenied.content)).toContain("box-review-only");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

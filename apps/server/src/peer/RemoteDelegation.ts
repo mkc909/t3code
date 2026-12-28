@@ -48,6 +48,14 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+} from "../mcp/OrchestrationPrelaunchPolicy.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -160,6 +168,7 @@ const make = Effect.gen(function* () {
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
@@ -248,7 +257,7 @@ const make = Effect.gen(function* () {
           message: `Provider instance ${named.providerInstanceId} there uses driver ${named.driverKind}, not ${requested.driverKind}.`,
         });
       }
-      return requested.providerInstanceId;
+      return { instanceId: requested.providerInstanceId, remoteProviders: providers };
     }
     const candidates = providers.filter(
       (provider) => provider.driverKind === requested.driverKind && provider.canRunChildTask,
@@ -263,7 +272,7 @@ const make = Effect.gen(function* () {
         message: `No instance of driver ${requested.driverKind} there can run a child task. orchestrator_capabilities with this environmentId lists its providers.`,
       });
     }
-    return chosen.providerInstanceId;
+    return { instanceId: chosen.providerInstanceId, remoteProviders: providers };
   });
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
@@ -304,14 +313,16 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
-      const instanceId =
+      const resolvedRemote =
         target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
+          ? undefined
           : yield* resolveRemoteInstance(scope, target.environmentId, {
               driverKind: target.driverKind,
               providerInstanceId: target.providerInstanceId,
               inheritedInstanceId: inherited.instanceId,
             });
+      const instanceId =
+        resolvedRemote?.instanceId ?? target.providerInstanceId ?? inherited.instanceId;
       const model =
         target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
       if (model === undefined) {
@@ -366,6 +377,69 @@ const make = Effect.gen(function* () {
       const key = input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Unable to read server settings.",
+            }),
+        ),
+      );
+      if (settings.orchestrationPrelaunchPolicy.enabled) {
+        const remoteProviders =
+          resolvedRemote?.remoteProviders ??
+          (yield* forwarding
+            .call(scope, RemoteCapabilitiesTool, target.environmentId, {})
+            .pipe(Effect.map((capabilities) => capabilities.providers)));
+        const remoteProvider = remoteProviders.find(
+          (provider) => provider.providerInstanceId === instanceId,
+        );
+        const localProvider =
+          remoteProvider !== undefined
+            ? undefined
+            : (yield* providerRegistry.getProviders).find(
+                (provider) => provider.instanceId === instanceId,
+              );
+        const driverKind =
+          remoteProvider?.driverKind ??
+          target.driverKind ??
+          resolveProviderDriverKind(localProvider, settings, instanceId);
+        const modelAliases =
+          remoteProvider !== undefined
+            ? collectProviderModelAliases({
+                provider: {
+                  driver: remoteProvider.driverKind,
+                  models: remoteProvider.models.map((entry) => ({
+                    slug: entry.id,
+                    name: entry.label ?? entry.id,
+                  })),
+                },
+                model,
+              })
+            : collectProviderModelAliases({ provider: localProvider, model });
+        const decision = evaluatePrelaunchPolicy({
+          policy: settings.orchestrationPrelaunchPolicy,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          target: {
+            driverKind,
+            providerInstanceId: instanceId,
+            model,
+            modelAliases,
+            role: input.role,
+            projectId: parent.thread.projectId,
+          },
+        });
+        if (!decision.allowed) {
+          return yield* prelaunchPolicyFailure(decision);
+        }
+        yield* logPrelaunchPolicyWarningIfStale(decision, {
+          surface: "remote_delegation",
+          providerInstanceId: instanceId,
+          model,
+          projectId: parent.thread.projectId,
+        });
+      }
       const launched = yield* forwarding.call(
         scope,
         ProjectToolkit.tools.t3_thread_launch,
@@ -384,6 +458,7 @@ const make = Effect.gen(function* () {
             threadId: parent.thread.id,
             title: parent.thread.title,
           },
+          ...(input.role === undefined ? {} : { delegatedRole: input.role }),
         },
       );
       const link = yield* links.get(target.environmentId).pipe(

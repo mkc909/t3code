@@ -1900,3 +1900,123 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "t3_thread_configure fails closed on driver-scoped deny and allow_only rules when instanceId driver is unresolved",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const dispatchedModels: Array<unknown> = [];
+      const configure = (instanceId: string, model: string) =>
+        server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: {
+              threadId: "unknown-driver-thread",
+              modelSelection: { instanceId, model },
+            },
+          })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(
+              ThreadManagement.ThreadManagementService,
+              ThreadManagement.ThreadManagementService.of({
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: ThreadId.make("unknown-driver-thread"),
+                    projectId: ProjectId.make("project-other"),
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  } as never),
+                getProjectThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: ThreadId.make("unknown-driver-thread"),
+                      projectId: ProjectId.make("project-other"),
+                      providerInstanceId: ProviderInstanceId.make("known-seat"),
+                      modelSelection: {
+                        instanceId: ProviderInstanceId.make("known-seat"),
+                        model: "allowed-model",
+                      },
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                      deletedAt: null,
+                    },
+                  } as never),
+                dispatch: (command: { readonly modelSelection?: unknown }) =>
+                  Effect.sync(() => {
+                    dispatchedModels.push(command.modelSelection);
+                    return { sequence: 1 } as never;
+                  }),
+              } as never),
+            ),
+          );
+
+      const deniedByDriverRule = yield* configure("mystery-seat", "any-model");
+      expect(declaredFailure(deniedByDriverRule)).toMatchObject({ code: "capability_denied" });
+      expect(JSON.stringify(deniedByDriverRule.content)).toContain("Driver could not be resolved");
+      expect(dispatchedModels).toEqual([]);
+
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "cfg-driver-pol",
+          version: "2",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "allow-only-project-1",
+              effect: "allow_only",
+              reason: "Restricted driver scope.",
+              drivers: [ProviderDriverKind.make("codex")],
+              projectIds: [ProjectId.make("project-1")],
+            },
+          ],
+        },
+      });
+      const deniedByAllowOnly = yield* configure("mystery-seat", "any-model");
+      expect(declaredFailure(deniedByAllowOnly)).toMatchObject({ code: "capability_denied" });
+      expect(JSON.stringify(deniedByAllowOnly.content)).toContain("Driver could not be resolved");
+      expect(dispatchedModels).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provideMerge(
+            ServerSettings.layerTest({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "cfg-driver-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-codex-driver",
+                    effect: "deny",
+                    reason: "Blocked driver.",
+                    drivers: [ProviderDriverKind.make("codex")],
+                  },
+                ],
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          ),
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+        ),
+      ),
+    ),
+);

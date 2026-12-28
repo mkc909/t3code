@@ -9,16 +9,21 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
   collectModelCandidates,
+  collectProviderModelAliases,
   evaluateCatalogModelPrelaunchPolicy,
+  evaluateCatalogSeatPrelaunchPolicy,
   evaluatePrelaunchPolicy,
   evaluateSeatPrelaunchPolicy,
   formatPrelaunchPolicyDenial,
+  logPrelaunchPolicyWarningIfStale,
   matchesModelPattern,
   prelaunchPolicyFailure,
+  resolveProviderDriverKind,
 } from "./OrchestrationPrelaunchPolicy.ts";
 
 describe("OrchestrationPrelaunchPolicy", () => {
@@ -368,4 +373,207 @@ describe("OrchestrationPrelaunchPolicy", () => {
       }).allowed,
     ).toBe(true);
   });
+
+  it("matches Antigravity legacy suffixed models against base family even without reasoning descriptors or when advertised", () => {
+    const agProvider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        { slug: "gemini-3.8-flash", name: "Flash Base", capabilities: null },
+        { slug: "gemini-3.8-flash-high", name: "Flash High", capabilities: null },
+      ],
+    };
+    const aliases = collectProviderModelAliases({
+      provider: agProvider,
+      model: "gemini-3.8-flash-high",
+      extraValues: ["gemini-3.8-flash-max"],
+    });
+    expect(aliases).toContain("gemini-3.8-flash");
+    const policy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "ag-legacy",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "deny-flash-base",
+          effect: "deny",
+          reason: "Exact base slug denied.",
+          modelPatterns: ["gemini-3.8-flash"],
+        },
+      ],
+    };
+    const decision = evaluatePrelaunchPolicy({
+      policy,
+      nowMs,
+      target: {
+        driverKind: agProvider.driver,
+        providerInstanceId: seatA,
+        model: "gemini-3.8-flash-high",
+        modelAliases: aliases,
+      },
+    });
+    expect(decision.allowed).toBe(false);
+    if (!decision.allowed && decision.kind === "owner_policy_denied") {
+      expect(decision.ruleId).toBe("deny-flash-base");
+    } else {
+      throw new Error("Expected owner_policy_denied");
+    }
+
+    const inheritedDecision = evaluatePrelaunchPolicy({
+      policy,
+      nowMs,
+      target: {
+        driverKind: agProvider.driver,
+        providerInstanceId: seatA,
+        model: "other-model",
+        modelAliases: collectProviderModelAliases({
+          provider: agProvider,
+          model: "other-model",
+          extraValues: ["gemini-3.8-flash-medium"],
+        }),
+      },
+    });
+    expect(inheritedDecision.allowed).toBe(false);
+  });
+
+  it("fails closed when driverKind is unresolved for driver-scoped deny and allow_only rules", () => {
+    expect(
+      resolveProviderDriverKind(
+        undefined,
+        { providerInstances: {} },
+        ProviderInstanceId.make("codex"),
+      ),
+    ).toBe(ProviderDriverKind.make("codex"));
+    expect(resolveProviderDriverKind(undefined, { providerInstances: {} }, seatA)).toBeUndefined();
+
+    const denyRule: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "drv-fc",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "deny-driver-alpha",
+          effect: "deny",
+          reason: "Blocked driver.",
+          drivers: [driverA],
+        },
+      ],
+    };
+    const denyDecision = evaluatePrelaunchPolicy({
+      policy: denyRule,
+      nowMs,
+      target: { providerInstanceId: seatA, model: "m" },
+    });
+    expect(denyDecision.allowed).toBe(false);
+    if (!denyDecision.allowed) {
+      expect(denyDecision.reason).toContain("Driver could not be resolved");
+    }
+
+    const allowOnlyRule: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "drv-fc",
+      version: "2",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "allow-driver-alpha-proj",
+          effect: "allow_only",
+          reason: "Restricted driver project.",
+          drivers: [driverA],
+          projectIds: [projectAllowed],
+        },
+      ],
+    };
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: allowOnlyRule,
+        nowMs,
+        target: { providerInstanceId: seatA, model: "m", projectId: projectOther },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: allowOnlyRule,
+        nowMs,
+        target: { providerInstanceId: seatA, model: "m", projectId: projectAllowed },
+      }).allowed,
+    ).toBe(true);
+  });
+
+  it("keeps role-scoped seats allowed in catalog seat evaluation", () => {
+    const policy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "cat-seat",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "review-only-seat",
+          effect: "allow_only",
+          reason: "Seat reserved for review role.",
+          providerInstanceIds: [seatA],
+          roles: ["review"],
+        },
+      ],
+    };
+    expect(
+      evaluateCatalogSeatPrelaunchPolicy({
+        policy,
+        nowMs,
+        target: { providerInstanceId: seatA, projectId: projectAllowed },
+      }).allowed,
+    ).toBe(true);
+    expect(
+      evaluateSeatPrelaunchPolicy({
+        policy,
+        nowMs,
+        target: { providerInstanceId: seatA, projectId: projectAllowed },
+      }).allowed,
+    ).toBe(false);
+  });
+
+  it.effect("emits orchestration-prelaunch-policy.stale warning when onExpired is warn_only", () =>
+    Effect.gen(function* () {
+      const logs: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        logs.push(message);
+      });
+      const expiresAt = "2026-12-27T00:00:00.000Z";
+      const decision = evaluatePrelaunchPolicy({
+        policy: {
+          enabled: true,
+          policyId: "stale-warn-pol",
+          version: "7",
+          expiresAt,
+          onExpired: "warn_only",
+          rules: [],
+        },
+        nowMs,
+        target: { providerInstanceId: seatA, model: "any-model" },
+      });
+      expect(decision).toMatchObject({
+        allowed: true,
+        staleWarning: true,
+        policyId: "stale-warn-pol",
+        policyVersion: "7",
+        expiresAt,
+      });
+      yield* logPrelaunchPolicyWarningIfStale(decision, {
+        surface: "unit_test",
+        providerInstanceId: seatA,
+      }).pipe(Effect.provide(Logger.layer([logger])));
+      expect(logs).toHaveLength(1);
+      const entry = logs[0];
+      expect(Array.isArray(entry)).toBe(true);
+      if (Array.isArray(entry)) {
+        expect(entry[0]).toBe("orchestration-prelaunch-policy.stale");
+        expect(entry[1]).toMatchObject({
+          policyId: "stale-warn-pol",
+          policyVersion: "7",
+          expiresAt,
+        });
+      }
+    }),
+  );
 });

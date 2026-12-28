@@ -27,6 +27,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import {
   collectProviderModelAliases,
   evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
   resolveProviderDriverKind,
 } from "../../OrchestrationPrelaunchPolicy.ts";
@@ -277,6 +278,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         if (!decision.allowed) {
           return yield* prelaunchPolicyFailure(decision);
         }
+        yield* logPrelaunchPolicyWarningIfStale(decision, {
+          surface: "t3_thread_configure",
+          providerInstanceId: modelSelection.instanceId,
+          model: modelSelection.model,
+          projectId: thread.projectId,
+        });
         yield* refuseAgentModePick({
           callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
           picked: modelSelection.options,

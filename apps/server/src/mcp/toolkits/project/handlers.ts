@@ -49,6 +49,7 @@ import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import {
   collectProviderModelAliases,
   evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
   resolveProviderDriverKind,
 } from "../../OrchestrationPrelaunchPolicy.ts";
@@ -299,6 +300,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const launchedModel =
           launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
         const replaying = launchedModel !== undefined;
+        const hasInitialMessage = Boolean(input.message?.trim()) || attachments.length > 0;
+        const messageCommandId = CommandId.make(`${commandId}:initial-message`);
+        const alreadyHasMessageRun = !replaying
+          ? false
+          : (yield* context.threads.hasReceipt(messageCommandId)) ||
+            (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
+              Effect.map(({ runs }) => runs.length > 0),
+              Effect.mapError(unavailable),
+            ));
+        const startsNewRun = replaying && hasInitialMessage && !alreadyHasMessageRun;
         if (launched !== null && replaying && launched.projectId !== projectId)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -334,7 +345,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
             : input.workspaceStrategy;
         let validatedModelSelection = input.modelSelection;
-        if (!replaying && input.modelSelection !== undefined) {
+        if ((!replaying || startsNewRun) && input.modelSelection !== undefined) {
           const requestedSelection = input.modelSelection;
           const { instanceId, model } = requestedSelection;
           const registry = yield* ProviderRegistry.ProviderRegistry;
@@ -388,7 +399,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               );
         }
         const fullServerSettings =
-          replaying || project === undefined
+          replaying && !startsNewRun
             ? undefined
             : yield* ServerSettings.ServerSettingsService.pipe(
                 Effect.flatMap((settings) => settings.getSettings),
@@ -439,7 +450,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // within the ceiling it was approved with.
         const projectDefaults = caller === undefined ? projectSettings : undefined;
         const modelSelection =
-          validatedModelSelection ??
+          (replaying && !startsNewRun ? launchedModel : validatedModelSelection) ??
           launchedModel ??
           caller?.modelSelection ??
           (projectDefaults
@@ -467,7 +478,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.orElseSucceed(() => runtimeMode),
               )
             : runtimeMode;
-        if (!replaying) {
+        if (!replaying || startsNewRun) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
           const launchCwd =
             strategy?.type === "existing_worktree" ? strategy.worktreePath : project?.workspaceRoot;
@@ -490,12 +501,19 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   provider: matchingProvider,
                   model: modelSelection.model,
                 }),
+                role: input.delegatedRole,
                 projectId,
               },
             });
             if (!decision.allowed) {
               return yield* prelaunchPolicyFailure(decision);
             }
+            yield* logPrelaunchPolicyWarningIfStale(decision, {
+              surface: "t3_thread_launch",
+              providerInstanceId: modelSelection.instanceId,
+              model: modelSelection.model,
+              projectId,
+            });
           }
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
