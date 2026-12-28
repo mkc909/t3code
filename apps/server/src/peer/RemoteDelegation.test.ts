@@ -4000,3 +4000,329 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "remote delegation fails closed on older peers omitting model-identity metadata only for model-pattern rules",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const legacyPeerProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("legacy-peer-seat"),
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "canonical-visible",
+              name: "Canonical Visible",
+              aliases: ["legacy-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const stripIdentityMetadata = (
+          capabilities: OrchestratorMcpCapabilitiesResult,
+        ): OrchestratorMcpCapabilitiesResult => ({
+          ...capabilities,
+          providers: capabilities.providers.map((provider) => {
+            const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+            return {
+              ...rest,
+              models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+            };
+          }),
+        });
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [legacyPeerProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (_input, next) =>
+          next().pipe(Effect.map(stripIdentityMetadata)),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // 1. Model-pattern rule fails closed when older peer omits catalogFiltered and aliases.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "older-peer-model-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-legacy-alias",
+                effect: "deny",
+                reason: "Legacy alias blocked.",
+                modelPatterns: ["legacy-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed without model-identity metadata.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: legacyPeerProvider.instanceId,
+            model: "canonical-visible",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 2. Role-only rule with zero modelPatterns still succeeds against the older peer.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "older-peer-role-only-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "allow-implementation-only",
+                effect: "allow_only",
+                reason: "Implementation role permitted.",
+                providerInstanceIds: [legacyPeerProvider.instanceId],
+                roles: ["implementation"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "May proceed when policy has no modelPatterns.",
+          role: "implementation",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: legacyPeerProvider.instanceId,
+            model: "canonical-visible",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a mixed-version rolling-upgrade search omits catalogFiltered",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rollingProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("rolling-search-seat"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            ...Array.from({ length: 9 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "truncatedcanonical",
+              name: "Truncated Canonical",
+              aliases: ["rolling-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [rollingProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let sawInitial = false;
+        let sawSearch = false;
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              if (input.search === undefined) {
+                sawInitial = true;
+                const entry = capabilities.providers.find(
+                  (provider) => provider.providerInstanceId === rollingProvider.instanceId,
+                );
+                expect(entry?.catalogFiltered).toBe(false);
+                expect(entry?.omittedModels ?? 0).toBeGreaterThan(0);
+                return capabilities;
+              }
+              sawSearch = true;
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) => {
+                  const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+                  return {
+                    ...rest,
+                    models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+                  };
+                }),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "rolling-search-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-rolling-alias",
+                effect: "deny",
+                reason: "Rolling alias blocked.",
+                modelPatterns: ["rolling-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed when follow-up search omits catalogFiltered.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: rollingProvider.instanceId,
+            model: "truncatedcanonical",
+          },
+        });
+        expect(sawInitial).toBe(true);
+        expect(sawSearch).toBe(true);
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when an Antigravity prefix search matches the slug but omits catalogFiltered",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rollingPrefixProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("rolling-prefix-seat"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-v2-high",
+              name: "Family V2 High",
+              isCustom: false,
+              capabilities: null,
+            },
+            ...Array.from({ length: 9 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "family-v2",
+              name: "Family V2",
+              aliases: ["family-v2-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [rollingPrefixProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const searchQueries: Array<string> = [];
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              if (input.search === undefined) {
+                const entry = capabilities.providers.find(
+                  (provider) => provider.providerInstanceId === rollingPrefixProvider.instanceId,
+                );
+                expect(entry?.catalogFiltered).toBe(false);
+                expect(entry?.omittedModels ?? 0).toBeGreaterThan(0);
+                expect(entry?.models.some((model) => model.id === "family-v2-high")).toBe(true);
+                expect(entry?.models.some((model) => model.id === "family-v2")).toBe(false);
+                return capabilities;
+              }
+              searchQueries.push(input.search);
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) => {
+                  const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+                  return {
+                    ...rest,
+                    models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+                  };
+                }),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "rolling-prefix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-family-v2-alias",
+                effect: "deny",
+                reason: "Rolling prefix alias blocked.",
+                modelPatterns: ["family-v2-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed when prefix search omits catalogFiltered.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: rollingPrefixProvider.instanceId,
+            model: "family-v2-high",
+          },
+        });
+        expect(searchQueries).toEqual(["family-v2"]);
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

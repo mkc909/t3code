@@ -3231,7 +3231,7 @@ const make = Effect.gen(function* () {
             };
           }),
           ...(omitted === 0 ? {} : { omittedModels: omitted }),
-          ...(catalogFiltered ? { catalogFiltered: true } : {}),
+          catalogFiltered,
           ...(provider.supportedRuntimeModes === undefined ||
           provider.supportedRuntimeModes.length === 0
             ? {}

@@ -6723,9 +6723,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                 .catalogFiltered,
               true,
             );
-            assert.isUndefined(
+            assert.equal(
               matchHidden.providers.find((provider) => provider.providerInstanceId === policySeat)!
                 .catalogFiltered,
+              false,
             );
 
             const matchHiddenAlias = yield* service.capabilities(scope, {
@@ -6737,17 +6738,19 @@ describe("OrchestratorMcpService provider resolution", () => {
               )!.catalogFiltered,
               true,
             );
-            assert.isUndefined(
+            assert.equal(
               matchHiddenAlias.providers.find(
                 (provider) => provider.providerInstanceId === policySeat,
               )!.catalogFiltered,
+              false,
             );
 
             const matchHiddenSubstring = yield* service.capabilities(scope, { search: "hidden" });
-            assert.isUndefined(
+            assert.equal(
               matchHiddenSubstring.providers.find(
                 (provider) => provider.providerInstanceId === hiddenSeat,
               )!.catalogFiltered,
+              false,
             );
 
             const matchPolicy = yield* service.capabilities(scope, {
@@ -6758,36 +6761,40 @@ describe("OrchestratorMcpService provider resolution", () => {
                 .catalogFiltered,
               true,
             );
-            assert.isUndefined(
+            assert.equal(
               matchPolicy.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
                 .catalogFiltered,
+              false,
             );
 
             const matchPolicySubstring = yield* service.capabilities(scope, {
               search: "policy-blocked",
             });
-            assert.isUndefined(
+            assert.equal(
               matchPolicySubstring.providers.find(
                 (provider) => provider.providerInstanceId === policySeat,
               )!.catalogFiltered,
+              false,
             );
 
             const matchVisibleHidden = yield* service.capabilities(scope, {
               search: "visible-other",
             });
-            assert.isUndefined(
+            assert.equal(
               matchVisibleHidden.providers.find(
                 (provider) => provider.providerInstanceId === hiddenSeat,
               )!.catalogFiltered,
+              false,
             );
 
             const matchVisiblePolicy = yield* service.capabilities(scope, {
               search: "visible-allowed",
             });
-            assert.isUndefined(
+            assert.equal(
               matchVisiblePolicy.providers.find(
                 (provider) => provider.providerInstanceId === policySeat,
               )!.catalogFiltered,
+              false,
             );
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
         }),

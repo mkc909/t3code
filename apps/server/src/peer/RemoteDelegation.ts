@@ -446,6 +446,10 @@ const make = Effect.gen(function* () {
           let mergedModels = mergeRemoteModels([], remoteProvider.models);
           const omitted = (remoteProvider.omittedModels ?? 0) > 0;
           const initialCatalogFiltered = remoteProvider.catalogFiltered === true;
+          if (remoteProvider.catalogFiltered === undefined) {
+            identityIncomplete = true;
+            incompleteDetail = "Remote peer capabilities response omitted model-identity metadata";
+          }
           const fetchSearch = (search: string) =>
             forwarding.call(scope, RemoteCapabilitiesTool, target.environmentId, { search }).pipe(
               Effect.map((capabilities) => {
@@ -453,9 +457,10 @@ const make = Effect.gen(function* () {
                   (entry) => entry.providerInstanceId === instanceId,
                 );
                 return {
+                  providerFound: provider !== undefined,
                   models: provider?.models ?? [],
                   omittedModels: provider?.omittedModels ?? 0,
-                  catalogFiltered: provider?.catalogFiltered === true,
+                  catalogFiltered: provider?.catalogFiltered,
                 };
               }),
             );
@@ -466,7 +471,15 @@ const make = Effect.gen(function* () {
           if (!hasModelMatch() || (!hasExactSlugMatch() && (omitted || initialCatalogFiltered))) {
             const modelSearch = yield* fetchSearch(model);
             mergedModels = mergeRemoteModels(mergedModels, modelSearch.models);
-            if (!hasModelMatch()) {
+            if (!modelSearch.providerFound) {
+              identityIncomplete = true;
+              incompleteDetail =
+                "Remote capabilities search response did not include the target provider catalog";
+            } else if (modelSearch.catalogFiltered === undefined) {
+              identityIncomplete = true;
+              incompleteDetail =
+                "Remote peer capabilities response omitted model-identity metadata";
+            } else if (!hasModelMatch()) {
               identityIncomplete = true;
               incompleteDetail =
                 modelSearch.omittedModels > 0
@@ -509,17 +522,28 @@ const make = Effect.gen(function* () {
               prefixQueries += 1;
               const prefixSearch = yield* fetchSearch(prefix);
               mergedModels = mergeRemoteModels(mergedModels, prefixSearch.models);
+              if (!prefixSearch.providerFound) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities prefix search response did not include the target provider catalog";
+              } else if (prefixSearch.catalogFiltered === undefined) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote peer capabilities response omitted model-identity metadata";
+              }
               if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
                 break;
               }
-              if (prefixSearch.omittedModels > 0) {
-                identityIncomplete = true;
-                incompleteDetail =
-                  "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
-              } else if (prefixSearch.catalogFiltered) {
-                identityIncomplete = true;
-                incompleteDetail =
-                  "Remote capabilities filtered matching models before confirming the Antigravity base family";
+              if (prefixSearch.providerFound && prefixSearch.catalogFiltered !== undefined) {
+                if (prefixSearch.omittedModels > 0) {
+                  identityIncomplete = true;
+                  incompleteDetail =
+                    "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
+                } else if (prefixSearch.catalogFiltered) {
+                  identityIncomplete = true;
+                  incompleteDetail =
+                    "Remote capabilities filtered matching models before confirming the Antigravity base family";
+                }
               }
             }
           }
