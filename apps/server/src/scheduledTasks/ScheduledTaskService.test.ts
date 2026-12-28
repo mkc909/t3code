@@ -13,6 +13,7 @@ import {
   SecretRef,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -1276,6 +1277,466 @@ it.effect("a run interrupted right after it reserves the task does not block the
       const second = yield* service.runNow({ id: task.id });
       assert.equal(second.threadId, ThreadId.make("thread:launched"));
       assert.equal(yield* Ref.get(launches), 1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const makeSkipReceiptTestLayer = (input: {
+  readonly onRegister: (tick: Effect.Effect<void>) => void;
+  readonly onLaunch: () => Effect.Effect<void>;
+  readonly loggerLayer: Layer.Layer<never>;
+}) =>
+  Layer.mergeAll(
+    ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            launch: () =>
+              input.onLaunch().pipe(
+                Effect.as({
+                  threadId: ThreadId.make("thread:skip-launcher"),
+                  resumed: false,
+                } as never),
+              ),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, effect: Effect.Effect<void, E, R>) =>
+              name === "scheduled-tasks"
+                ? Effect.context<R>().pipe(
+                    Effect.tap((context) =>
+                      Effect.sync(() => {
+                        input.onRegister(effect.pipe(Effect.provideContext(context), Effect.orDie));
+                      }),
+                    ),
+                    Effect.asVoid,
+                  )
+                : Effect.void,
+          }),
+        ),
+      ),
+    ),
+    input.loggerLayer,
+  );
+
+const captureSkipWarnings = () => {
+  const entries: Array<Record<string, unknown>> = [];
+  const loggerLayer = Logger.layer([
+    Logger.make(({ message }) => {
+      if (
+        Array.isArray(message) &&
+        message[0] === "scheduled-task.dispatch.skipped" &&
+        typeof message[1] === "object" &&
+        message[1] !== null
+      ) {
+        entries.push(message[1] as Record<string, unknown>);
+      }
+    }),
+  ]);
+  return { entries, loggerLayer };
+};
+
+const insertDueTask = (
+  sql: SqlClient.SqlClient,
+  row: {
+    readonly id: string;
+    readonly next: string | null;
+    readonly enabled?: number;
+    readonly lastRunAt?: string | null;
+    readonly prompt?: string;
+    readonly createdAt?: string;
+  },
+) =>
+  sql`INSERT INTO scheduled_tasks ${sql.insert({
+    task_id: row.id,
+    title: "task",
+    prompt: row.prompt ?? "Run task",
+    enabled: row.enabled ?? 1,
+    schedule_json: '{"type":"interval","everyMs":60000}',
+    project_id: "project:test",
+    thread_id: null,
+    workspace_strategy_json: '{"type":"root"}',
+    model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+    runtime_mode: "full-access",
+    interaction_mode: "default",
+    created_by: "user",
+    creation_source: "web",
+    created_at: row.createdAt ?? "2026-09-09T11:00:00.000Z",
+    updated_at: row.createdAt ?? "2026-09-09T11:00:00.000Z",
+    next_run_at: row.next,
+    last_run_at: row.lastRunAt ?? null,
+    last_run_status: "never",
+    last_run_error: null,
+    run_count: 0,
+  })}`;
+
+it.effect(
+  "logs structured skip receipts for all silent scheduled skip paths and omits invalid timestamps",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-09-09T12:00:00.000Z");
+      yield* TestClock.setTime(DateTime.toEpochMillis(now));
+      const { entries, loggerLayer } = captureSkipWarnings();
+      let tick: Effect.Effect<void> = Effect.void;
+      let onTriggerLaunch: Effect.Effect<void> = Effect.void;
+      const layer = makeSkipReceiptTestLayer({
+        onRegister: (effect) => {
+          tick = effect;
+        },
+        onLaunch: () => onTriggerLaunch,
+        loggerLayer,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const secretPrompt = "SUPER-SECRET-PROMPT-DO-NOT-LOG";
+        const corruptTimestamp = "not-a-timestamp-SECRET-VALUE";
+
+        // 1. already_reserved_active_run (task:active is read as due before runNow reserves it)
+        yield* insertDueTask(sql, {
+          id: "task:0-reserve-holder",
+          next: "2026-09-09T11:54:00.000Z",
+        });
+        yield* insertDueTask(sql, {
+          id: "task:active",
+          next: "2026-09-09T11:55:00.000Z",
+          prompt: secretPrompt,
+        });
+        const launchEntered = yield* Deferred.make<void>();
+        const releaseLaunch = yield* Deferred.make<void>();
+        let runningFiber: Fiber.Fiber<unknown, unknown> | undefined;
+        let launchCount = 0;
+        onTriggerLaunch = Effect.suspend(() => {
+          launchCount += 1;
+          if (launchCount === 1) {
+            return Effect.forkChild(
+              service.runNow({ id: ScheduledTaskId.make("task:active") }),
+            ).pipe(
+              Effect.tap((fiber) =>
+                Effect.sync(() => {
+                  runningFiber = fiber;
+                }),
+              ),
+              Effect.andThen(Deferred.await(launchEntered)),
+            );
+          }
+          return Deferred.succeed(launchEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseLaunch)),
+          );
+        }).pipe(Effect.orDie);
+        const pollFiber = yield* Effect.forkChild(tick);
+        yield* Deferred.await(launchEntered);
+        yield* Fiber.await(pollFiber);
+        yield* Deferred.succeed(releaseLaunch, undefined);
+        if (runningFiber !== undefined) yield* Fiber.await(runningFiber);
+
+        assert.equal(entries.length, 1);
+        assert.deepEqual(entries[0], {
+          taskId: "task:active",
+          threadId: null,
+          trigger: "scheduled",
+          reason: "already_reserved_active_run",
+          lastRunStatus: "never",
+          nextRunAt: "2026-09-09T11:55:00.000Z",
+        });
+        assert.isFalse(NodeUtil.inspect(entries).includes(secretPrompt));
+
+        // 2. task_deleted_mid_poll + task_disabled + missing_next_run_at +
+        //    invalid_next_run_at + next_run_at_in_future via a single poll snapshot.
+        entries.length = 0;
+        yield* sql`DELETE FROM scheduled_tasks`;
+        yield* insertDueTask(sql, {
+          id: "task:0-mutator",
+          next: "2026-09-09T11:50:00.000Z",
+        });
+        yield* insertDueTask(sql, {
+          id: "task:1-deleted",
+          next: "2026-09-09T11:51:00.000Z",
+          prompt: secretPrompt,
+        });
+        yield* insertDueTask(sql, {
+          id: "task:2-disabled",
+          next: "2026-09-09T11:52:00.000Z",
+          prompt: secretPrompt,
+        });
+        yield* insertDueTask(sql, {
+          id: "task:3-missing",
+          next: "2026-09-09T11:53:00.000Z",
+          prompt: secretPrompt,
+        });
+        yield* insertDueTask(sql, {
+          id: "task:4-invalid",
+          next: "2026-09-09T11:54:00.000Z",
+          prompt: secretPrompt,
+        });
+        yield* insertDueTask(sql, {
+          id: "task:5-future",
+          next: "2026-09-09T11:55:00.000Z",
+          prompt: secretPrompt,
+        });
+        onTriggerLaunch = Effect.gen(function* () {
+          yield* service.delete({ id: ScheduledTaskId.make("task:1-deleted") });
+          yield* sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id = 'task:2-disabled'`;
+          yield* sql`UPDATE scheduled_tasks SET next_run_at = NULL WHERE task_id = 'task:3-missing'`;
+          yield* sql`UPDATE scheduled_tasks SET next_run_at = ${corruptTimestamp} WHERE task_id = 'task:4-invalid'`;
+          yield* sql`UPDATE scheduled_tasks SET next_run_at = '2026-09-09T14:30:00+02:00' WHERE task_id = 'task:5-future'`;
+        }).pipe(Effect.orDie);
+        yield* tick;
+
+        assert.deepEqual(
+          entries.map((entry) => [entry.taskId, entry.reason]),
+          [
+            ["task:1-deleted", "task_deleted_mid_poll"],
+            ["task:2-disabled", "task_disabled"],
+            ["task:3-missing", "missing_next_run_at"],
+            ["task:4-invalid", "invalid_next_run_at"],
+            ["task:5-future", "next_run_at_in_future"],
+          ],
+        );
+        assert.isFalse("nextRunAt" in entries[2]!);
+        assert.isFalse("nextRunAt" in entries[3]!);
+        assert.equal(entries[4]!.nextRunAt, "2026-09-09T12:30:00.000Z");
+        const rendered = NodeUtil.inspect(entries, { depth: null });
+        assert.isFalse(rendered.includes(secretPrompt));
+        assert.isFalse(rendered.includes(corruptTimestamp));
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("throttles skip receipts with monotonic time across backward wall-clock jumps", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const baseMs = DateTime.toEpochMillis(DateTime.makeUnsafe("2026-09-09T12:00:00.000Z"));
+    let wallMs = baseMs;
+    let monotonicNanos = 1_000_000_000n;
+    const baseClock = yield* Clock.Clock;
+    const skewedClock: Clock.Clock = {
+      ...baseClock,
+      currentTimeMillisUnsafe: () => wallMs,
+      currentTimeMillis: Effect.sync(() => wallMs),
+      currentTimeNanosUnsafe: () => monotonicNanos,
+      currentTimeNanos: Effect.sync(() => monotonicNanos),
+    };
+    const { entries, loggerLayer } = captureSkipWarnings();
+    let tick: Effect.Effect<void> = Effect.void;
+    const layer = makeSkipReceiptTestLayer({
+      onRegister: (effect) => {
+        tick = effect;
+      },
+      onLaunch: () =>
+        sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id = 'task:throttled'`.pipe(
+          Effect.orDie,
+        ),
+      loggerLayer,
+    }).pipe(Layer.provideMerge(Layer.succeed(Clock.Clock, skewedClock)));
+
+    yield* Effect.gen(function* () {
+      yield* insertDueTask(sql, {
+        id: "task:0-mutator",
+        next: "2026-09-09T11:40:00.000Z",
+      });
+      yield* insertDueTask(sql, {
+        id: "task:throttled",
+        next: "2026-09-09T11:45:00.000Z",
+      });
+      yield* tick;
+      assert.equal(entries.length, 1);
+
+      // Re-enable for the next poll; jump wall clock backward by 10m while monotonic moves +30s.
+      wallMs = baseMs - 600_000;
+      monotonicNanos += 30_000_000_000n;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = 'task:0-mutator'`;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1 WHERE task_id = 'task:throttled'`;
+      yield* tick;
+      assert.equal(entries.length, 1);
+
+      // Advance another +30s monotonic (60s total elapsed) with wall clock still behind poll 1.
+      monotonicNanos += 30_000_000_000n;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = 'task:0-mutator'`;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1 WHERE task_id = 'task:throttled'`;
+      yield* tick;
+      assert.equal(entries.length, 2);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("bounds skip-log dedupe keys at 256 and clears only the exact deleted task bucket", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = DateTime.makeUnsafe("2026-09-09T12:00:00.000Z");
+    yield* TestClock.setTime(DateTime.toEpochMillis(now));
+    const { entries, loggerLayer } = captureSkipWarnings();
+    let tick: Effect.Effect<void> = Effect.void;
+    let onTriggerLaunch: Effect.Effect<void> = Effect.void;
+    const layer = makeSkipReceiptTestLayer({
+      onRegister: (effect) => {
+        tick = effect;
+      },
+      onLaunch: () => onTriggerLaunch,
+      loggerLayer,
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+      // 1. Exact task-ID bucket deletion with a delimiter-colliding sibling id.
+      const exactId = ScheduledTaskId.make("task:prefix");
+      const collidingId = ScheduledTaskId.make("task:prefix\0other");
+      yield* insertDueTask(sql, {
+        id: "task:mutator-prefix",
+        next: "2026-09-09T11:50:00.000Z",
+      });
+      yield* insertDueTask(sql, { id: exactId, next: "2026-09-09T11:55:00.000Z" });
+      yield* insertDueTask(sql, { id: collidingId, next: "2026-09-09T11:55:00.000Z" });
+      onTriggerLaunch =
+        sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id IN (${exactId}, ${collidingId})`.pipe(
+          Effect.orDie,
+        );
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => entry.taskId),
+        [exactId, collidingId],
+      );
+
+      entries.length = 0;
+      yield* service.delete({ id: exactId });
+      yield* insertDueTask(sql, { id: exactId, next: "2026-09-09T11:55:00.000Z" });
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:50:00.000Z' WHERE task_id = 'task:mutator-prefix'`;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1 WHERE task_id = ${collidingId}`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => entry.taskId),
+        [exactId],
+      );
+
+      // 2. Evict oldest entry once 257 distinct keys are recorded within the window.
+      entries.length = 0;
+      yield* sql`DELETE FROM scheduled_tasks`;
+      yield* insertDueTask(sql, {
+        id: "task:mutator-evict",
+        next: "2026-09-09T11:40:00.000Z",
+      });
+      for (let i = 0; i < 257; i += 1) {
+        yield* insertDueTask(sql, {
+          id: `task:evict-${String(i).padStart(3, "0")}`,
+          next: "2026-09-09T11:55:00.000Z",
+        });
+      }
+      onTriggerLaunch =
+        sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id LIKE 'task:evict-%'`.pipe(
+          Effect.orDie,
+        );
+      yield* tick;
+      assert.equal(entries.length, 257);
+
+      entries.length = 0;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = 'task:mutator-evict'`;
+      // Check evict-001 first (still retained at cap=256), then evict-000 (evicted by evict-256).
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1 WHERE task_id = 'task:evict-001'`;
+      yield* tick;
+      assert.deepEqual(entries, []);
+
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = 'task:mutator-evict'`;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1 WHERE task_id = 'task:evict-000'`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => entry.taskId),
+        ["task:evict-000"],
+      );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("evicts scheduler skip-log dedupe keys in strict arrival order on equal timestamps", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = DateTime.makeUnsafe("2026-09-09T12:00:00.000Z");
+    yield* TestClock.setTime(DateTime.toEpochMillis(now));
+    const { entries, loggerLayer } = captureSkipWarnings();
+    let tick: Effect.Effect<void> = Effect.void;
+    let onTriggerLaunch: Effect.Effect<void> = Effect.void;
+    const layer = makeSkipReceiptTestLayer({
+      onRegister: (effect) => {
+        tick = effect;
+      },
+      onLaunch: () => onTriggerLaunch,
+      loggerLayer,
+    });
+
+    yield* Effect.gen(function* () {
+      const taskA = ScheduledTaskId.make("task:fifo-a");
+      const taskB = ScheduledTaskId.make("task:fifo-b");
+      const mutator = ScheduledTaskId.make("task:mutator-fifo");
+      const resetMutator = sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = ${mutator}`;
+
+      yield* insertDueTask(sql, { id: mutator, next: "2026-09-09T11:40:00.000Z" });
+      yield* insertDueTask(sql, { id: taskA, next: "2026-09-09T11:50:00.000Z" });
+      yield* insertDueTask(sql, { id: taskB, next: "2026-09-09T11:51:00.000Z" });
+      onTriggerLaunch =
+        sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id LIKE 'task:fifo-%'`.pipe(
+          Effect.orDie,
+        );
+
+      // Record A1 (seq 0) then B1 (seq 1) at the same millisecond.
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [
+          [taskA, "2026-09-09T11:50:00.000Z"],
+          [taskB, "2026-09-09T11:51:00.000Z"],
+        ],
+      );
+
+      // Record A2 (seq 2) at the same millisecond; bucket A moves after bucket B in Map order.
+      entries.length = 0;
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:52:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [[taskA, "2026-09-09T11:52:00.000Z"]],
+      );
+
+      // Fill with 254 distinct keys (total 257 > cap 256) at the same millisecond; evicts A1.
+      entries.length = 0;
+      yield* resetMutator;
+      for (let i = 0; i < 254; i += 1) {
+        yield* insertDueTask(sql, {
+          id: `task:fifo-fill-${String(i).padStart(3, "0")}`,
+          next: "2026-09-09T11:55:00.000Z",
+        });
+      }
+      yield* tick;
+      assert.equal(entries.length, 254);
+
+      // B1 and A2 must still be retained; check them before A1.
+      entries.length = 0;
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:51:00.000Z' WHERE task_id = ${taskB}`;
+      yield* tick;
+      assert.deepEqual(entries, []);
+
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:52:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(entries, []);
+
+      // A1 must have been evicted ahead of B1.
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:50:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [[taskA, "2026-09-09T11:50:00.000Z"]],
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -29,6 +29,7 @@ import {
   managedRuntimeModeDenial,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
@@ -320,8 +321,38 @@ function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: 
   });
 }
 
+const DISPATCH_SKIP_LOG_WINDOW_MS = 60_000;
+const DISPATCH_SKIP_LOG_MAX_KEYS = 256;
+
+interface DispatchSkipLogEntry {
+  readonly loggedAtMs: number;
+  readonly seq: number;
+}
+
+interface DispatchSkipLogWindowState {
+  readonly nextSeq: number;
+  readonly buckets: ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, DispatchSkipLogEntry>>;
+}
+
+type DispatchSkipReason =
+  | "already_reserved_active_run"
+  | "task_deleted_mid_poll"
+  | "task_disabled"
+  | "missing_next_run_at"
+  | "invalid_next_run_at"
+  | "next_run_at_in_future";
+
 function iso(value: DateTime.DateTime): string {
   return DateTime.formatIso(DateTime.toUtc(value));
+}
+
+function canonicalIsoTimestamp(value: string | null): string | undefined {
+  if (value === null) return undefined;
+  const parsed = DateTime.make(value);
+  if (Option.isNone(parsed) || !Number.isFinite(DateTime.toEpochMillis(parsed.value))) {
+    return undefined;
+  }
+  return iso(parsed.value);
 }
 
 const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
@@ -526,6 +557,15 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
+    const dispatchSkipLogWindows = yield* Ref.make<DispatchSkipLogWindowState>({
+      nextSeq: 0,
+      buckets: new Map(),
+    });
+    // Separate bounded map prevents stale task_deleted_mid_poll runs from repopulating live buckets.
+    const deletedDispatchSkipLogWindows = yield* Ref.make<DispatchSkipLogWindowState>({
+      nextSeq: 0,
+      buckets: new Map(),
+    });
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
@@ -974,6 +1014,113 @@ export const layer = Layer.effect(
       if (updated.length > 0) yield* notifyChanged;
     });
 
+    const monotonicNowMs = Effect.map(Clock.currentTimeNanos, (nanos) =>
+      Number(nanos / 1_000_000n),
+    );
+
+    const takeDispatchSkipLogSlot = (
+      windowsRef: Ref.Ref<DispatchSkipLogWindowState>,
+      taskId: ScheduledTaskId,
+      reason: DispatchSkipReason,
+      canonicalNextRunAt: string | undefined,
+    ) =>
+      monotonicNowMs.pipe(
+        Effect.flatMap((nowMs) => {
+          const subKey = JSON.stringify([reason, canonicalNextRunAt ?? null]);
+          return Ref.modify(windowsRef, (state): readonly [boolean, DispatchSkipLogWindowState] => {
+            const lastEntry = state.buckets.get(taskId)?.get(subKey);
+            if (
+              lastEntry !== undefined &&
+              nowMs - lastEntry.loggedAtMs < DISPATCH_SKIP_LOG_WINDOW_MS
+            ) {
+              return [false, state];
+            }
+            const next = new Map<ScheduledTaskId, Map<string, DispatchSkipLogEntry>>();
+            let totalKeys = 0;
+            for (const [entryTaskId, bucket] of state.buckets) {
+              const fresh = new Map<string, DispatchSkipLogEntry>();
+              for (const [entrySubKey, entry] of bucket) {
+                if (nowMs - entry.loggedAtMs < DISPATCH_SKIP_LOG_WINDOW_MS) {
+                  fresh.set(entrySubKey, entry);
+                  totalKeys += 1;
+                }
+              }
+              if (fresh.size > 0) {
+                next.set(entryTaskId, fresh);
+              }
+            }
+            const targetBucket = next.get(taskId) ?? new Map<string, DispatchSkipLogEntry>();
+            if (!targetBucket.has(subKey)) {
+              while (totalKeys >= DISPATCH_SKIP_LOG_MAX_KEYS) {
+                let oldestTaskId: ScheduledTaskId | undefined;
+                let oldestSubKey: string | undefined;
+                let oldestLoggedAt = Number.POSITIVE_INFINITY;
+                let oldestSeq = Number.POSITIVE_INFINITY;
+                for (const [entryTaskId, bucket] of next) {
+                  for (const [entrySubKey, entry] of bucket) {
+                    if (
+                      entry.loggedAtMs < oldestLoggedAt ||
+                      (entry.loggedAtMs === oldestLoggedAt && entry.seq < oldestSeq)
+                    ) {
+                      oldestLoggedAt = entry.loggedAtMs;
+                      oldestSeq = entry.seq;
+                      oldestTaskId = entryTaskId;
+                      oldestSubKey = entrySubKey;
+                    }
+                  }
+                }
+                if (oldestTaskId === undefined || oldestSubKey === undefined) break;
+                const oldestBucket = next.get(oldestTaskId);
+                oldestBucket?.delete(oldestSubKey);
+                if (oldestBucket !== undefined && oldestBucket.size === 0) {
+                  next.delete(oldestTaskId);
+                }
+                totalKeys -= 1;
+              }
+            }
+            targetBucket.delete(subKey);
+            targetBucket.set(subKey, { loggedAtMs: nowMs, seq: state.nextSeq });
+            next.delete(taskId);
+            next.set(taskId, targetBucket);
+            return [true, { nextSeq: state.nextSeq + 1, buckets: next }];
+          });
+        }),
+      );
+
+    const logDispatchSkipped = Effect.fnUntraced(function* (input: {
+      readonly task: ScheduledTask;
+      readonly trigger: "scheduled";
+      readonly reason: DispatchSkipReason;
+      readonly windowsRef?: Ref.Ref<DispatchSkipLogWindowState>;
+    }) {
+      const canonicalLastRunAt = canonicalIsoTimestamp(input.task.lastRunAt);
+      const canonicalNextRunAt = canonicalIsoTimestamp(input.task.nextRunAt);
+      const shouldLog = yield* takeDispatchSkipLogSlot(
+        input.windowsRef ?? dispatchSkipLogWindows,
+        input.task.id,
+        input.reason,
+        canonicalNextRunAt,
+      );
+      if (!shouldLog) return;
+      yield* Effect.logWarning("scheduled-task.dispatch.skipped", {
+        taskId: input.task.id,
+        threadId: input.task.threadId,
+        trigger: input.trigger,
+        reason: input.reason,
+        lastRunStatus: input.task.lastRunStatus,
+        ...(canonicalLastRunAt === undefined ? {} : { lastRunAt: canonicalLastRunAt }),
+        ...(canonicalNextRunAt === undefined ? {} : { nextRunAt: canonicalNextRunAt }),
+      });
+    });
+
+    const forgetDispatchSkipLogWindows = (id: ScheduledTaskId) =>
+      Ref.update(dispatchSkipLogWindows, (state) => {
+        if (!state.buckets.has(id)) return state;
+        const buckets = new Map(state.buckets);
+        buckets.delete(id);
+        return { ...state, buckets };
+      });
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       trigger: "scheduled" | "manual" | "webhook",
@@ -998,6 +1145,12 @@ export const layer = Layer.effect(
           if (trigger !== "scheduled") {
             return yield* taskError("Schedule task not found.", { taskId: task.id });
           }
+          yield* logDispatchSkipped({
+            task,
+            trigger,
+            reason: "task_deleted_mid_poll",
+            windowsRef: deletedDispatchSkipLogWindows,
+          });
           return { task, threadId: null, dispatchFailed: false };
         }
         if (
@@ -1019,6 +1172,18 @@ export const layer = Layer.effect(
             Option.isNone(parsedNextRunAt) ||
             DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
         ) {
+          const skipReason: DispatchSkipReason = !active.enabled
+            ? "task_disabled"
+            : active.nextRunAt === null
+              ? "missing_next_run_at"
+              : Option.isNone(parsedNextRunAt)
+                ? "invalid_next_run_at"
+                : "next_run_at_in_future";
+          yield* logDispatchSkipped({
+            task: active,
+            trigger,
+            reason: skipReason,
+          });
           return { task: active, threadId: null, dispatchFailed: false };
         }
         // A thread that stays busy would otherwise collect one copy of the
@@ -1261,7 +1426,11 @@ export const layer = Layer.effect(
             ? run
             : trigger !== "scheduled"
               ? Effect.fail(taskError("Schedule task is already running.", { taskId: task.id }))
-              : Effect.succeed({ task, threadId: null, dispatchFailed: false }),
+              : logDispatchSkipped({
+                  task,
+                  trigger,
+                  reason: "already_reserved_active_run",
+                }).pipe(Effect.as({ task, threadId: null, dispatchFailed: false })),
         (reserved) =>
           reserved
             ? Ref.update(activeRuns, (active) => {
@@ -1721,6 +1890,7 @@ export const layer = Layer.effect(
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
       deleteRow(input.id).pipe(
         Effect.andThen(forgetWebhookTask(input.id)),
+        Effect.andThen(forgetDispatchSkipLogWindows(input.id)),
         Effect.andThen(notifyChanged),
         Effect.as({ id: input.id }),
       );
@@ -1747,9 +1917,12 @@ export const layer = Layer.effect(
             taskError("Could not delete thread's schedule tasks.", { cause }),
           ),
         );
-      yield* Effect.forEach(removed, ({ task_id }) => forgetWebhookTask(task_id), {
-        discard: true,
-      });
+      yield* Effect.forEach(
+        removed,
+        ({ task_id }) =>
+          forgetWebhookTask(task_id).pipe(Effect.andThen(forgetDispatchSkipLogWindows(task_id))),
+        { discard: true },
+      );
       if (removed.length > 0) yield* notifyChanged;
     });
 
