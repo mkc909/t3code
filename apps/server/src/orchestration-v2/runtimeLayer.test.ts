@@ -14839,7 +14839,7 @@ const layerScheduledPrelaunchPolicyTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(
+  Layer.provideMerge(
     ServerSettings.layerTest({
       providerInstances: {
         [modelSelection.instanceId]: { driver: "codex", enabled: true },
@@ -15235,6 +15235,871 @@ it.layer(layerScheduledPrelaunchPolicyTest)(
             .pipe(Effect.flip);
           assert.equal(mcpFailure._tag, "OrchestratorDispatchError");
           assert.include(String(mcpFailure.cause), "[owner-policy]");
+        }),
+    );
+
+    it.effect(
+      "blocks steer_in_place onto a denied live turn even when next-turn selection is allowed, while restart_active checks replacement selection",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          const startActiveTurn = (threadId: ThreadId, activeModel: ModelSelection) =>
+            Effect.gen(function* () {
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`${threadId}:create`),
+                threadId,
+                projectId: scheduledPrelaunchPolicyProjectId,
+                title: `Steer policy ${threadId}`,
+                modelSelection: activeModel,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: process.cwd(),
+              });
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`${threadId}:start`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:start`),
+                text: "Initial active turn",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+              });
+              const initial = yield* orchestrator.getThreadProjection(threadId);
+              const run = initial.runs[0]!;
+              const providerThread = initial.providerThreads[0]!;
+              const now = yield* DateTime.now;
+              const providerSession = {
+                id: providerThread.providerSessionId!,
+                driver,
+                providerInstanceId: activeModel.instanceId,
+                status: "running" as const,
+                cwd: process.cwd(),
+                model: activeModel.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              };
+              const providerTurn = {
+                id: ProviderTurnId.make(`${threadId}:turn`),
+                providerThreadId: providerThread.id,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running" as const,
+                startedAt: now,
+                completedAt: null,
+              };
+              yield* eventSink.write({
+                commandId: CommandId.make(`${threadId}:running`),
+                events: [
+                  {
+                    id: EventId.make(`${threadId}:run-running`),
+                    type: "run.updated",
+                    threadId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: { ...run, status: "running", startedAt: now },
+                  },
+                  {
+                    id: EventId.make(`${threadId}:session-attached`),
+                    type: "provider-session.attached",
+                    threadId,
+                    occurredAt: now,
+                    payload: providerSession,
+                  },
+                  {
+                    id: EventId.make(`${threadId}:turn-running`),
+                    type: "provider-turn.updated",
+                    threadId,
+                    runId: run.id,
+                    occurredAt: now,
+                    payload: providerTurn,
+                  },
+                ],
+              });
+              return { run, providerSession, providerTurn };
+            });
+
+          const sessionById = new Map<string, ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+          const sessionSpy = vi
+            .spyOn(sessions, "get")
+            .mockImplementation((id) =>
+              Effect.succeed(Option.fromUndefinedOr(sessionById.get(id))),
+            );
+          yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+
+          // (a) Denied live turn + allowed next-turn selection + steer_in_place -> DENIED, zero steer effects.
+          const steerInPlaceThread = ThreadId.make("mcp-policy-steer-in-place-denied");
+          const s1 = yield* startActiveTurn(steerInPlaceThread, blockedModelSelection);
+          sessionById.set(s1.providerSession.id, {
+            providerSession: s1.providerSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          const steerDeniedCmd = CommandId.make(`${steerInPlaceThread}:mcp-steer`);
+          const steerDenied = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: steerDeniedCmd,
+              threadId: steerInPlaceThread,
+              messageId: MessageId.make(`${steerInPlaceThread}:mcp-steer`),
+              modelSelection,
+              text: "Try steering denied active run with allowed next-turn selection",
+              attachments: [],
+              dispatchMode: { type: "steer_active", targetRunId: s1.run.id },
+            })
+            .pipe(Effect.flip);
+          assert.equal(steerDenied._tag, "OrchestratorDispatchError");
+          assert.include(String(steerDenied.cause), "[owner-policy]");
+          assert.lengthOf(yield* outbox.listByCommandId(steerDeniedCmd), 0);
+
+          // (b) Denied live turn + allowed replacement selection + restart_active -> ALLOWED.
+          const restartAllowedThread = ThreadId.make("mcp-policy-restart-allowed");
+          const s2 = yield* startActiveTurn(restartAllowedThread, blockedModelSelection);
+          sessionById.set(s2.providerSession.id, {
+            providerSession: s2.providerSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          const restartAllowedCmd = CommandId.make(`${restartAllowedThread}:mcp-restart`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: restartAllowedCmd,
+            threadId: restartAllowedThread,
+            messageId: MessageId.make(`${restartAllowedThread}:mcp-restart`),
+            modelSelection,
+            text: "Restart denied active run onto allowed model",
+            attachments: [],
+            dispatchMode: { type: "restart_active", targetRunId: s2.run.id },
+          });
+          assert.isAbove((yield* outbox.listByCommandId(restartAllowedCmd)).length, 0);
+
+          // (c) Allowed live turn + denied replacement selection + restart_active -> DENIED.
+          const restartDeniedThread = ThreadId.make("mcp-policy-restart-denied");
+          const s3 = yield* startActiveTurn(restartDeniedThread, modelSelection);
+          sessionById.set(s3.providerSession.id, {
+            providerSession: s3.providerSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          const restartDeniedCmd = CommandId.make(`${restartDeniedThread}:mcp-restart-denied`);
+          const restartDenied = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: restartDeniedCmd,
+              threadId: restartDeniedThread,
+              messageId: MessageId.make(`${restartDeniedThread}:mcp-restart-denied`),
+              modelSelection: blockedModelSelection,
+              text: "Try restarting allowed active run onto denied model",
+              attachments: [],
+              dispatchMode: { type: "restart_active", targetRunId: s3.run.id },
+            })
+            .pipe(Effect.flip);
+          assert.equal(restartDenied._tag, "OrchestratorDispatchError");
+          assert.include(String(restartDenied.cause), "[owner-policy]");
+          assert.lengthOf(yield* outbox.listByCommandId(restartDeniedCmd), 0);
+        }),
+    );
+
+    it.effect(
+      "denies manual queued-message.promote-to-steer without mutating queuedRun and holds automatic deferred steers denied by policy",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          const sessionById = new Map<string, ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+          const sessionSpy = vi
+            .spyOn(sessions, "get")
+            .mockImplementation((id) =>
+              Effect.succeed(Option.fromUndefinedOr(sessionById.get(id))),
+            );
+          yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+
+          // (a) Manual queued-message.promote-to-steer onto denied live target -> DENIED, queuedRun untouched.
+          const manualThread = ThreadId.make("mcp-policy-manual-promote-denied");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${manualThread}:create`),
+            threadId: manualThread,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Manual promote deny",
+            modelSelection: blockedModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${manualThread}:active`),
+            threadId: manualThread,
+            messageId: MessageId.make(`${manualThread}:active`),
+            text: "Active blocked turn",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${manualThread}:queued-mcp`),
+            threadId: manualThread,
+            messageId: MessageId.make(`${manualThread}:queued-mcp`),
+            modelSelection,
+            text: "Queued MCP run with allowed explicit selection",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const manualBefore = yield* orchestrator.getThreadProjection(manualThread);
+          const manualActive = manualBefore.runs.find((run) => run.status !== "queued")!;
+          const manualQueued = manualBefore.runs.find((run) => run.status === "queued")!;
+          const manualProviderThread = manualBefore.providerThreads[0]!;
+          const manualNow = yield* DateTime.now;
+          const manualSession = {
+            id: manualProviderThread.providerSessionId!,
+            driver,
+            providerInstanceId: blockedModelSelection.instanceId,
+            status: "running" as const,
+            cwd: process.cwd(),
+            model: blockedModelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: manualNow,
+            updatedAt: manualNow,
+            lastError: null,
+          };
+          sessionById.set(manualSession.id, {
+            providerSession: manualSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          yield* eventSink.write({
+            commandId: CommandId.make(`${manualThread}:running`),
+            events: [
+              {
+                id: EventId.make(`${manualThread}:run-running`),
+                type: "run.updated",
+                threadId: manualThread,
+                runId: manualActive.id,
+                occurredAt: manualNow,
+                payload: { ...manualActive, status: "running", startedAt: manualNow },
+              },
+              {
+                id: EventId.make(`${manualThread}:session-attached`),
+                type: "provider-session.attached",
+                threadId: manualThread,
+                occurredAt: manualNow,
+                payload: manualSession,
+              },
+              {
+                id: EventId.make(`${manualThread}:turn-running`),
+                type: "provider-turn.updated",
+                threadId: manualThread,
+                runId: manualActive.id,
+                occurredAt: manualNow,
+                payload: {
+                  id: ProviderTurnId.make(`${manualThread}:turn`),
+                  providerThreadId: manualProviderThread.id,
+                  nodeId: manualActive.rootNodeId!,
+                  runAttemptId: manualActive.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running" as const,
+                  startedAt: manualNow,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+
+          const promoteCmd = CommandId.make(`${manualThread}:promote`);
+          const promoteFailure = yield* orchestrator
+            .dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: promoteCmd,
+              threadId: manualThread,
+              queuedRunId: manualQueued.id,
+              targetRunId: manualActive.id,
+            })
+            .pipe(Effect.flip);
+          assert.equal(promoteFailure._tag, "OrchestratorDispatchError");
+          assert.include(String(promoteFailure.cause), "[owner-policy]");
+          assert.lengthOf(yield* outbox.listByCommandId(promoteCmd), 0);
+          const manualAfter = yield* orchestrator.getThreadProjection(manualThread);
+          const manualQueuedAfter = manualAfter.runs.find((run) => run.id === manualQueued.id);
+          assert.equal(manualQueuedAfter?.status, "queued");
+          assert.notEqual(manualQueuedAfter?.queueHeld, true);
+
+          // (b) Automatic deferred-steer promotion after target becomes running on denied model -> held.
+          const autoThread = ThreadId.make("mcp-policy-deferred-steer-held");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${autoThread}:create`),
+            threadId: autoThread,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Deferred steer hold",
+            modelSelection: blockedModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${autoThread}:active`),
+            threadId: autoThread,
+            messageId: MessageId.make(`${autoThread}:active`),
+            text: "Starting blocked turn",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${autoThread}:queued-mcp`),
+            threadId: autoThread,
+            messageId: MessageId.make(`${autoThread}:queued-mcp`),
+            modelSelection,
+            text: "Deferred MCP steer onto blocked live turn",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const autoBefore = yield* orchestrator.getThreadProjection(autoThread);
+          const autoActive = autoBefore.runs.find((run) => run.status !== "queued")!;
+          const autoQueued = autoBefore.runs.find((run) => run.status === "queued")!;
+          const autoProviderThread = autoBefore.providerThreads[0]!;
+          const autoNow = yield* DateTime.now;
+          const autoSession = {
+            id: autoProviderThread.providerSessionId!,
+            driver,
+            providerInstanceId: blockedModelSelection.instanceId,
+            status: "running" as const,
+            cwd: process.cwd(),
+            model: blockedModelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: autoNow,
+            updatedAt: autoNow,
+            lastError: null,
+          };
+          sessionById.set(autoSession.id, {
+            providerSession: autoSession,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          const autoTurnId = ProviderTurnId.make(`${autoThread}:turn`);
+          const afterSeq = yield* eventSink.latestSequence();
+          const heldDeferred = yield* Deferred.make<void>();
+          const watcher = yield* eventSink
+            .stream({ afterSequence: afterSeq, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === autoThread &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === autoQueued.id &&
+                  stored.event.payload.queueHeld === true,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.ensuring(Deferred.succeed(heldDeferred, undefined)),
+              Effect.forkScoped,
+            );
+          yield* eventSink.write({
+            commandId: CommandId.make(`${autoThread}:park-deferred`),
+            events: [
+              {
+                id: EventId.make(`${autoThread}:run-running`),
+                type: "run.updated",
+                threadId: autoThread,
+                runId: autoActive.id,
+                occurredAt: autoNow,
+                payload: { ...autoActive, status: "running", startedAt: autoNow },
+              },
+              {
+                id: EventId.make(`${autoThread}:session-attached`),
+                type: "provider-session.attached",
+                threadId: autoThread,
+                occurredAt: autoNow,
+                payload: autoSession,
+              },
+              {
+                id: EventId.make(`${autoThread}:queued-parked`),
+                type: "run.updated",
+                threadId: autoThread,
+                runId: autoQueued.id,
+                occurredAt: autoNow,
+                payload: { ...autoQueued, steerWhenReadyRunId: autoActive.id },
+              },
+            ],
+          });
+          yield* eventSink.write({
+            commandId: CommandId.make(`${autoThread}:turn-ready`),
+            events: [
+              {
+                id: EventId.make(`${autoThread}:turn-running`),
+                type: "provider-turn.updated",
+                threadId: autoThread,
+                runId: autoActive.id,
+                occurredAt: autoNow,
+                payload: {
+                  id: autoTurnId,
+                  providerThreadId: autoProviderThread.id,
+                  nodeId: autoActive.rootNodeId!,
+                  runAttemptId: autoActive.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running" as const,
+                  startedAt: autoNow,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+          yield* Deferred.await(heldDeferred);
+          yield* Fiber.join(watcher);
+
+          const autoAfter = yield* orchestrator.getThreadProjection(autoThread);
+          const autoQueuedAfter = autoAfter.runs.find((run) => run.id === autoQueued.id);
+          assert.equal(autoQueuedAfter?.status, "queued");
+          assert.isTrue(autoQueuedAfter?.queueHeld);
+          assert.isUndefined(autoQueuedAfter?.steerWhenReadyRunId);
+          const deferredCmd = CommandId.make(
+            `command:deferred-steer:${autoQueued.id}:${autoActive.id}:${autoActive.activeAttemptId}`,
+          );
+          assert.lengthOf(yield* outbox.listByCommandId(deferredCmd), 0);
+        }),
+    );
+
+    it.effect(
+      "holds only denied MCP queue entries so direct UI work queued behind them still drains",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const events = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          yield* seedProject({
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Scheduled prelaunch policy",
+            workspaceRoot: process.cwd(),
+            defaultModelSelection: modelSelection,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          });
+
+          // (a) Denied MCP entry ahead of direct UI entry -> only MCP entry is held, UI entry drains.
+          const mixedThread = ThreadId.make("mcp-policy-queue-partial-hold");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${mixedThread}:create`),
+            threadId: mixedThread,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Partial queue hold",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${mixedThread}:active`),
+            threadId: mixedThread,
+            messageId: MessageId.make(`${mixedThread}:active`),
+            text: "Active turn",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${mixedThread}:queued-mcp`),
+            threadId: mixedThread,
+            messageId: MessageId.make(`${mixedThread}:queued-mcp`),
+            text: "MCP entry that will become denied",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${mixedThread}:queued-ui`),
+            threadId: mixedThread,
+            messageId: MessageId.make(`${mixedThread}:queued-ui`),
+            text: "Direct UI entry behind MCP entry",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const mixedBefore = yield* orchestrator.getThreadProjection(mixedThread);
+          const mixedActive = mixedBefore.runs.find((run) => run.status !== "queued")!;
+          const mixedQueued = mixedBefore.runs
+            .filter((run) => run.status === "queued")
+            .toSorted((left, right) => left.ordinal - right.ordinal);
+          const mcpQueued = mixedQueued[0]!;
+          const uiQueued = mixedQueued[1]!;
+          const mixedNow = yield* DateTime.now;
+          const mixedAfterSeq = yield* events.latestSequence();
+          const uiStartedDeferred = yield* Deferred.make<void>();
+          const uiStartedWatcher = yield* events
+            .stream({ afterSequence: mixedAfterSeq, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === mixedThread &&
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === uiQueued.id &&
+                  stored.event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.ensuring(Deferred.succeed(uiStartedDeferred, undefined)),
+              Effect.forkScoped,
+            );
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${mixedThread}:model-switched`),
+                type: "thread.model-selection-updated",
+                threadId: mixedThread,
+                occurredAt: mixedNow,
+                payload: {
+                  ...mixedBefore.thread,
+                  modelSelection: blockedModelSelection,
+                  updatedAt: mixedNow,
+                },
+              },
+              {
+                id: EventId.make(`${mixedThread}:active-completed`),
+                type: "run.updated",
+                threadId: mixedThread,
+                runId: mixedActive.id,
+                occurredAt: mixedNow,
+                payload: { ...mixedActive, status: "completed", completedAt: mixedNow },
+              },
+            ],
+          });
+          yield* Deferred.await(uiStartedDeferred);
+          yield* Fiber.join(uiStartedWatcher);
+
+          const mixedAfter = yield* orchestrator.getThreadProjection(mixedThread);
+          const mcpAfter = mixedAfter.runs.find((run) => run.id === mcpQueued.id);
+          const uiAfter = mixedAfter.runs.find((run) => run.id === uiQueued.id);
+          assert.equal(mcpAfter?.status, "queued");
+          assert.isTrue(mcpAfter?.queueHeld);
+          assert.notEqual(uiAfter?.status, "queued");
+          assert.notEqual(uiAfter?.status, "failed");
+          assert.notEqual(uiAfter?.queueHeld, true);
+          assert.lengthOf(
+            yield* outbox.listByCommandId(
+              CommandId.make(`command:system:start-queued:${mcpQueued.id}`),
+            ),
+            0,
+          );
+          assert.isAbove(
+            (yield* outbox.listByCommandId(
+              CommandId.make(`command:system:start-queued:${uiQueued.id}`),
+            )).length,
+            0,
+          );
+
+          // (b) Only denied MCP entries queued -> all denied entries are held and none start.
+          const allDeniedThread = ThreadId.make("mcp-policy-queue-all-denied");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${allDeniedThread}:create`),
+            threadId: allDeniedThread,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "All denied queue hold",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${allDeniedThread}:active`),
+            threadId: allDeniedThread,
+            messageId: MessageId.make(`${allDeniedThread}:active`),
+            text: "Active turn",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${allDeniedThread}:queued-mcp-1`),
+            threadId: allDeniedThread,
+            messageId: MessageId.make(`${allDeniedThread}:queued-mcp-1`),
+            text: "First denied MCP entry",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${allDeniedThread}:queued-mcp-2`),
+            threadId: allDeniedThread,
+            messageId: MessageId.make(`${allDeniedThread}:queued-mcp-2`),
+            text: "Second denied MCP entry",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const allBefore = yield* orchestrator.getThreadProjection(allDeniedThread);
+          const allActive = allBefore.runs.find((run) => run.status !== "queued")!;
+          const allQueued = allBefore.runs.filter((run) => run.status === "queued");
+          const allNow = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${allDeniedThread}:model-switched`),
+                type: "thread.model-selection-updated",
+                threadId: allDeniedThread,
+                occurredAt: allNow,
+                payload: {
+                  ...allBefore.thread,
+                  modelSelection: blockedModelSelection,
+                  updatedAt: allNow,
+                },
+              },
+              {
+                id: EventId.make(`${allDeniedThread}:active-completed`),
+                type: "run.updated",
+                threadId: allDeniedThread,
+                runId: allActive.id,
+                occurredAt: allNow,
+                payload: { ...allActive, status: "completed", completedAt: allNow },
+              },
+            ],
+          });
+
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${allDeniedThread}:resume`),
+            threadId: allDeniedThread,
+          });
+
+          const allAfter = yield* orchestrator.getThreadProjection(allDeniedThread);
+          for (const queued of allQueued) {
+            const after = allAfter.runs.find((run) => run.id === queued.id);
+            assert.equal(after?.status, "queued");
+            assert.isTrue(after?.queueHeld);
+            assert.lengthOf(
+              yield* outbox.listByCommandId(
+                CommandId.make(`command:system:start-queued:${queued.id}`),
+              ),
+              0,
+            );
+          }
+        }),
+    );
+
+    it.effect(
+      "denies active_steering promotion when target model is allowed but promoted queued MCP model becomes denied",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const originalPolicy = (yield* settings.getSettings).orchestrationPrelaunchPolicy;
+          yield* Effect.addFinalizer(() =>
+            settings
+              .updateSettings({ orchestrationPrelaunchPolicy: originalPolicy })
+              .pipe(Effect.ignore),
+          );
+
+          const modelA = modelSelection;
+          const modelB = {
+            instanceId: modelSelection.instanceId,
+            model: "next-turn-model-b",
+          } satisfies ModelSelection;
+          const threadId = ThreadId.make("mcp-policy-promote-denied-next-turn");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Promote denied model B onto allowed model A",
+            modelSelection: modelA,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "Active allowed turn on model A",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:queued-mcp-b`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued-mcp-b`),
+            modelSelection: modelB,
+            text: "Queued MCP message on model B",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const activeRun = before.runs.find((run) => run.status !== "queued")!;
+          const queuedRun = before.runs.find((run) => run.status === "queued")!;
+          const providerThread = before.providerThreads[0]!;
+          const now = yield* DateTime.now;
+          const providerSession = {
+            id: providerThread.providerSessionId!,
+            driver,
+            providerInstanceId: modelA.instanceId,
+            status: "running" as const,
+            cwd: process.cwd(),
+            model: modelA.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          };
+          const sessionSpy = vi.spyOn(sessions, "get").mockImplementation((id) =>
+            Effect.succeed(
+              id === providerSession.id
+                ? Option.some({
+                    providerSession,
+                  } as ProviderAdapter.ProviderAdapterV2SessionRuntime)
+                : Option.none(),
+            ),
+          );
+          yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+          yield* eventSink.write({
+            commandId: CommandId.make(`${threadId}:running`),
+            events: [
+              {
+                id: EventId.make(`${threadId}:run-running`),
+                type: "run.updated",
+                threadId,
+                runId: activeRun.id,
+                occurredAt: now,
+                payload: { ...activeRun, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`${threadId}:session-attached`),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: providerSession,
+              },
+              {
+                id: EventId.make(`${threadId}:turn-running`),
+                type: "provider-turn.updated",
+                threadId,
+                runId: activeRun.id,
+                occurredAt: now,
+                payload: {
+                  id: ProviderTurnId.make(`${threadId}:turn`),
+                  providerThreadId: providerThread.id,
+                  nodeId: activeRun.rootNodeId!,
+                  runAttemptId: activeRun.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running" as const,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+
+          // Update policy after queuing so model B is now denied while active model A stays allowed.
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              ...originalPolicy,
+              version: "2",
+              rules: [
+                ...originalPolicy.rules,
+                {
+                  id: "deny-model-b",
+                  effect: "deny",
+                  reason: "Model B blocked by updated owner policy.",
+                  modelPatterns: [modelB.model],
+                },
+              ],
+            },
+          });
+
+          const promoteCmd = CommandId.make(`${threadId}:promote-b`);
+          const promoteFailure = yield* orchestrator
+            .dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: promoteCmd,
+              threadId,
+              queuedRunId: queuedRun.id,
+              targetRunId: activeRun.id,
+            })
+            .pipe(Effect.flip);
+          assert.equal(promoteFailure._tag, "OrchestratorDispatchError");
+          assert.include(String(promoteFailure.cause), "[owner-policy]");
+          assert.lengthOf(yield* outbox.listByCommandId(promoteCmd), 0);
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const queuedAfter = after.runs.find((run) => run.id === queuedRun.id);
+          assert.equal(queuedAfter?.status, "queued");
+          assert.deepEqual(after.thread.modelSelection, modelA);
         }),
     );
   },

@@ -4564,3 +4564,260 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "remote delegation fails closed when initial catalog and search report conflicting option roles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-role-conflict-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-family",
+              name: "Base Family",
+              aliases: ["base-alias"],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let initialRole: "none" | "reasoning" = "none";
+        let searchRole: "none" | "reasoning" = "reasoning";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const role = isSearch ? searchRole : initialRole;
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models: provider.models.map((model) => ({
+                          ...model,
+                          options: [
+                            {
+                              id: "depth_mode",
+                              values: ["high"],
+                              role,
+                            },
+                          ],
+                        })),
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-role-conflict-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+
+        // Initial reports "none", search reports "reasoning" -> must fail closed.
+        const conflictNoneThenReasoning = yield* a.call("delegate_task", {
+          task: "Must fail closed on none-vs-reasoning conflict.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-alias",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(conflictNoneThenReasoning.isError).toBe(true);
+        expect(JSON.stringify(conflictNoneThenReasoning.content)).toContain("capability_denied");
+        expect(JSON.stringify(conflictNoneThenReasoning.content)).toContain(
+          "conflicting role metadata",
+        );
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Vice versa: initial reports "reasoning", search reports "none" -> must fail closed.
+        initialRole = "reasoning";
+        searchRole = "none";
+        const conflictReasoningThenNone = yield* a.call("delegate_task", {
+          task: "Must fail closed on reasoning-vs-none conflict.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-alias",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(conflictReasoningThenNone.isError).toBe(true);
+        expect(JSON.stringify(conflictReasoningThenNone.content)).toContain("capability_denied");
+        expect(JSON.stringify(conflictReasoningThenNone.content)).toContain(
+          "conflicting role metadata",
+        );
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation falls back to base family option descriptors for legacy antigravity variants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-legacy-variant-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-base",
+              name: "Family Base",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "low", label: "Low" },
+                      { id: "high", label: "High" },
+                    ],
+                  },
+                  {
+                    id: "style_preset",
+                    label: "Style",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+            {
+              slug: "family-base-legacy",
+              name: "Family Base Legacy",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-legacy-variant-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+
+        // (a) Non-reasoning option role resolved from base family allows legacy variant.
+        const allowedNonReasoning = yield* a.call("delegate_task", {
+          task: "Allowed legacy variant with non-reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "style_preset", value: "high" }],
+          },
+        });
+        expect(allowedNonReasoning.isError).toBe(false);
+
+        // (a) Reasoning option with non-denied value resolved from base family allows legacy variant.
+        const allowedLowReasoning = yield* a.call("delegate_task", {
+          task: "Allowed legacy variant with low reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(allowedLowReasoning.isError).toBe(false);
+
+        // (b) Deny rule matching synthesized -<suffix> alias denies legacy variant using base family descriptor.
+        yield* Ref.set(thread.launched, null);
+        const deniedHighReasoning = yield* a.call("delegate_task", {
+          task: "Denied legacy variant with high reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(deniedHighReasoning.isError).toBe(true);
+        expect(JSON.stringify(deniedHighReasoning.content)).toContain("deny-high-suffix");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
