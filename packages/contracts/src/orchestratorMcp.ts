@@ -25,7 +25,12 @@ import {
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
-import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
+import {
+  OrchestrationPrelaunchTaskRole,
+  ProviderInteractionMode,
+  ProviderRequestKind,
+  RuntimeMode,
+} from "./providerPolicy.ts";
 import { PullRequestState } from "./pullRequest.ts";
 import {
   ThreadLinkedPullRequest,
@@ -137,14 +142,7 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 ]);
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
-export const OrchestratorMcpTaskRole = Schema.Literals([
-  "implementation",
-  "research",
-  "review",
-  "design",
-  "test",
-  "general",
-]);
+export const OrchestratorMcpTaskRole = OrchestrationPrelaunchTaskRole;
 export type OrchestratorMcpTaskRole = typeof OrchestratorMcpTaskRole.Type;
 
 export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
@@ -655,6 +653,8 @@ export const OrchestratorMcpModelOption = Schema.Struct({
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
   default: Schema.optional(ProviderOptionSelectionValue),
+  /** Descriptor role on current servers (`"none"` when uncategorized); absent on older peers. */
+  role: Schema.optional(Schema.Literals(["reasoning", "mode", "none"])),
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 
@@ -667,11 +667,14 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       id: Schema.String,
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
+      aliases: Schema.optional(Schema.Array(Schema.String)),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
     }),
   ),
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */
   omittedModels: Schema.optional(NonNegativeInt),
+  /** Explicit boolean on current servers (true if models were hidden); absent on older peers. */
+  catalogFiltered: Schema.optional(Schema.Boolean),
   runtimeModes: Schema.optional(Schema.Array(RuntimeMode)),
   canRunChildTask: Schema.Boolean,
   canRunCrossProviderChildTask: Schema.Boolean,

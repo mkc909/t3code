@@ -13,6 +13,7 @@ import {
   type ModelSelection,
   type ProjectScript,
   type RuntimeMode,
+  type OrchestrationPrelaunchPolicy,
   type OrchestrationV2ThreadShell,
   ThreadId,
 } from "@t3tools/contracts";
@@ -59,11 +60,17 @@ const clientLaunchHarness = (input: {
   readonly providers?: readonly ServerProvider[];
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
+  readonly orchestrationPrelaunchPolicy?: OrchestrationPrelaunchPolicy;
+  readonly extraRunsByThread?: ReadonlyMap<
+    ThreadId,
+    ReadonlyArray<{ readonly userMessageId: string }>
+  >;
   readonly overrideScripts?: readonly ProjectScript[];
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
+  readonly linked?: boolean;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
 }) => {
@@ -83,6 +90,9 @@ const clientLaunchHarness = (input: {
     }),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
+      ...(input.orchestrationPrelaunchPolicy === undefined
+        ? {}
+        : { orchestrationPrelaunchPolicy: input.orchestrationPrelaunchPolicy }),
       ...(input.defaultRuntimeMode === undefined
         ? {}
         : { defaultRuntimeMode: input.defaultRuntimeMode }),
@@ -115,6 +125,7 @@ const clientLaunchHarness = (input: {
         label: "Claude Code",
         access: input.runtimeModeCeiling,
         hostedAppUrl: input.hostedAppUrl,
+        ...(input.linked === undefined ? {} : { linked: input.linked }),
       },
       issuedAt: 0,
       capabilities: new Set(["orchestration" as const]),
@@ -133,6 +144,34 @@ const clientLaunchHarness = (input: {
                 deletedAt: null,
               } as unknown as OrchestrationV2ThreadShell),
         );
+      },
+      hasReceipt: (commandId) =>
+        Effect.succeed(
+          input.launched.some(
+            (candidate) =>
+              candidate.initialMessage !== undefined &&
+              `${candidate.commandId}:initial-message` === String(commandId),
+          ),
+        ),
+      hasAcceptedReceipt: (commandId, threadId) =>
+        Effect.succeed(
+          input.launched.some(
+            (candidate) =>
+              candidate.threadId === threadId &&
+              candidate.initialMessage !== undefined &&
+              `${candidate.commandId}:initial-message` === String(commandId),
+          ),
+        ),
+      getThreadRecords: (threadId) => {
+        const launch = input.launched.find((candidate) => candidate.threadId === threadId);
+        const extraRuns = input.extraRunsByThread?.get(threadId) ?? [];
+        const initialRuns =
+          launch?.initialMessage === undefined
+            ? []
+            : [{ userMessageId: launch.initialMessage.messageId }];
+        return Effect.succeed({
+          runs: [...initialRuns, ...extraRuns],
+        } as never);
       },
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
@@ -1466,4 +1505,506 @@ it.effect("a project update or create that is refused tells the agent why", () =
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     expect(dropped.at(-1)?.result).toMatchObject({ code: "invalid_request" });
   }),
+);
+
+it.effect(
+  "t3_thread_launch enforces orchestrationPrelaunchPolicy for explicit and default selections and permits replays",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const blockedModel = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4",
+      };
+      const allowedModel = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-haiku-4",
+      };
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-27T00:00:00.000Z",
+        models: [
+          {
+            slug: blockedModel.model,
+            name: "Blocked Fixture",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: allowedModel.model,
+            name: "Allowed Fixture",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: blockedModel,
+        providers: [provider],
+        launched,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "launch-pol",
+          version: "1",
+          approvalRef: "APR-LAUNCH",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-sonnet",
+              effect: "deny",
+              reason: "Blocked fixture model.",
+              modelPatterns: ["*sonnet*"],
+            },
+          ],
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(harness.dependencies),
+          ),
+        ),
+      );
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(harness.dependencies));
+
+      const explicitDenied = yield* launch({
+        title: "Blocked explicit",
+        projectId: harness.projectId,
+        modelSelection: blockedModel,
+        message: "blocked explicit",
+      });
+      expect(explicitDenied.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(0);
+
+      const defaultDenied = yield* launch({
+        title: "Blocked default",
+        projectId: harness.projectId,
+        message: "blocked default",
+      });
+      expect(defaultDenied.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(0);
+
+      const allowed = yield* launch({
+        title: "Allowed launch",
+        projectId: harness.projectId,
+        clientRequestId: "launch-replay-1",
+        modelSelection: allowedModel,
+        message: "allowed launch",
+      });
+      expect(allowed.at(-1)?.result).toMatchObject({
+        projectId: harness.projectId,
+        modelSelection: allowedModel,
+      });
+      expect(launched).toHaveLength(1);
+
+      const replayed = yield* launch({
+        title: "Allowed launch",
+        projectId: harness.projectId,
+        clientRequestId: "launch-replay-1",
+        message: "allowed launch",
+      });
+      expect(replayed.at(-1)?.result).toMatchObject({
+        projectId: harness.projectId,
+        modelSelection: allowedModel,
+      });
+      expect(launched).toHaveLength(2);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch re-checks policy on prompt-less replay adding a message and enforces delegatedRole",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const blockedModel = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        model: "blocked-model",
+      };
+      const allowedModel = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        model: "allowed-model",
+      };
+      const roleOnlyModel = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        model: "role-model",
+      };
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-27T00:00:00.000Z",
+        models: [
+          { slug: blockedModel.model, name: "Blocked", isCustom: false, capabilities: null },
+          { slug: allowedModel.model, name: "Allowed", isCustom: false, capabilities: null },
+          { slug: roleOnlyModel.model, name: "RoleOnly", isCustom: false, capabilities: null },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: allowedModel,
+        providers: [provider],
+        launched,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "launch-replay-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [],
+        },
+      });
+      const built = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(harness.dependencies),
+          ),
+        ),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(Effect.provide(built));
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(built));
+
+      // Create an idle (prompt-less) thread while allowed.
+      const idle = yield* launch({
+        title: "Idle first",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-replay-1",
+        modelSelection: blockedModel,
+      });
+      expect(idle.at(-1)?.result).toMatchObject({ modelSelection: blockedModel });
+      expect(launched).toHaveLength(1);
+
+      // Update policy to block both blockedModel and non-review roles on roleOnlyModel.
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "launch-replay-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-blocked-model",
+                  effect: "deny",
+                  reason: "Blocked model.",
+                  modelPatterns: ["blocked-model"],
+                },
+                {
+                  id: "allow-review-role-only",
+                  effect: "allow_only",
+                  reason: "Review role required.",
+                  modelPatterns: ["role-model"],
+                  roles: ["review"],
+                },
+              ],
+            },
+          }),
+        ),
+        Effect.provide(built),
+      );
+
+      // Replay adding a message with the original blocked selection fails closed.
+      const replayBlockedOriginal = yield* launch({
+        title: "Idle first",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-replay-1",
+        message: "now start run",
+      });
+      expect(replayBlockedOriginal.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+
+      // Replay adding a message while swapping to an unadvertised/blocked selection fails closed.
+      const replaySwappedBlocked = yield* launch({
+        title: "Idle first",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-replay-1",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("seat-alpha"),
+          model: "blocked-model",
+        },
+        message: "swap and start",
+      });
+      expect(replaySwappedBlocked.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+
+      // Replay adding a message while swapping to a role-restricted model without role fails closed.
+      const replayRoleDenied = yield* launch({
+        title: "Idle first",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-replay-1",
+        modelSelection: roleOnlyModel,
+        message: "needs role",
+      });
+      expect(replayRoleDenied.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+
+      // Replay adding a message with an unadvertised swapped model fails validation before launch.
+      const replaySwappedInvalid = yield* launch({
+        title: "Idle first",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-replay-1",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("seat-alpha"),
+          model: "unadvertised-model",
+        },
+        message: "invalid swap",
+      });
+      expect(replaySwappedInvalid.at(-1)?.result).toMatchObject({ code: "model_unavailable" });
+      expect(launched).toHaveLength(1);
+
+      // Local callers (linkOrigin === undefined) cannot self-assert delegatedRole.
+      const localSelfAssertedRole = yield* launch({
+        title: "Local self-asserted role denied",
+        projectId: harness.projectId,
+        modelSelection: roleOnlyModel,
+        delegatedRole: "review",
+        message: "try self-asserting review",
+      });
+      expect(localSelfAssertedRole.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+
+      // Linked callers (linkOrigin !== undefined) enforce role-scoped policy via delegatedRole.
+      const linkedLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const linkedHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: allowedModel,
+        providers: [provider],
+        launched: linkedLaunched,
+        linked: true,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "launch-linked-role-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "allow-review-role-only",
+              effect: "allow_only",
+              reason: "Review role required.",
+              modelPatterns: ["role-model"],
+              roles: ["review"],
+            },
+          ],
+        },
+      });
+      const linkedBuilt = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(linkedHarness.dependencies),
+          ),
+        ),
+      );
+      const linkedToolkit = yield* ProjectToolkit.pipe(Effect.provide(linkedBuilt));
+      const linkedLaunch = (args: Parameters<typeof linkedToolkit.handle<"t3_thread_launch">>[1]) =>
+        linkedToolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(linkedBuilt));
+
+      const deniedRoleLaunch = yield* linkedLaunch({
+        title: "Role denied",
+        projectId: linkedHarness.projectId,
+        modelSelection: roleOnlyModel,
+        delegatedRole: "implementation",
+        message: "run impl",
+      });
+      expect(deniedRoleLaunch.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(linkedLaunched).toHaveLength(0);
+
+      const allowedRoleLaunch = yield* linkedLaunch({
+        title: "Role allowed",
+        projectId: linkedHarness.projectId,
+        modelSelection: roleOnlyModel,
+        delegatedRole: "review",
+        message: "run review",
+      });
+      expect(allowedRoleLaunch.at(-1)?.result).toMatchObject({ modelSelection: roleOnlyModel });
+      expect(linkedLaunched).toHaveLength(1);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch does not exempt replay adding a message when only an unrelated run exists",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const extraRunsByThread = new Map<
+        ThreadId,
+        ReadonlyArray<{ readonly userMessageId: string }>
+      >();
+      const targetModel = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        model: "blocked-model",
+      };
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("seat-alpha"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-27T00:00:00.000Z",
+        models: [{ slug: targetModel.model, name: "Blocked", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: targetModel,
+        providers: [provider],
+        launched,
+        extraRunsByThread,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "unrelated-run-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [],
+        },
+      });
+      const built = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(harness.dependencies),
+          ),
+        ),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(Effect.provide(built));
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(built));
+
+      const idle = yield* launch({
+        title: "Idle before unrelated run",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-unrelated-1",
+        modelSelection: targetModel,
+      });
+      expect(idle.at(-1)?.result).toMatchObject({ modelSelection: targetModel });
+      expect(launched).toHaveLength(1);
+      extraRunsByThread.set(launched[0]!.threadId!, [{ userMessageId: "unrelated-message-id" }]);
+
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "unrelated-run-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-blocked-after-unrelated",
+                  effect: "deny",
+                  reason: "Blocked model.",
+                  modelPatterns: ["blocked-model"],
+                },
+              ],
+            },
+          }),
+        ),
+        Effect.provide(built),
+      );
+
+      const replayed = yield* launch({
+        title: "Idle before unrelated run",
+        projectId: harness.projectId,
+        clientRequestId: "promptless-unrelated-1",
+        message: "start after unrelated run",
+      });
+      expect(replayed.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch canonicalizes case-insensitive advertised slugs while preserving non-slug aliases",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const instanceId = ProviderInstanceId.make("codex-canonical-seat");
+      const provider: ServerProvider = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-28T00:00:00.000Z",
+        models: [
+          { slug: "Model-X", name: "Model X", isCustom: false, capabilities: null },
+          {
+            slug: "model-y",
+            name: "Model Y",
+            aliases: ["model-x", "y-alias"],
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: { instanceId, model: "Model-X" },
+        providers: [provider],
+        launched,
+      });
+      const built = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(harness.dependencies),
+          ),
+        ),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(Effect.provide(built));
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(built));
+
+      const canonicalResult = yield* launch({
+        title: "Case-variant slug",
+        projectId: harness.projectId,
+        clientRequestId: "canon-slug-1",
+        modelSelection: { instanceId, model: "model-x" },
+      });
+      expect(canonicalResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId, model: "Model-X" },
+      });
+      expect(launched[0]?.modelSelection).toEqual({ instanceId, model: "Model-X" });
+
+      const aliasResult = yield* launch({
+        title: "Non-slug alias",
+        projectId: harness.projectId,
+        clientRequestId: "alias-preserve-1",
+        modelSelection: { instanceId, model: "y-alias" },
+      });
+      expect(aliasResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId, model: "y-alias" },
+      });
+      expect(launched[1]?.modelSelection).toEqual({ instanceId, model: "y-alias" });
+    }),
 );

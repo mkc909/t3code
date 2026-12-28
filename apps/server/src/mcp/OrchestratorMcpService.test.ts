@@ -40,6 +40,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1750,6 +1751,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -1874,6 +1876,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -1963,6 +1966,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -2519,9 +2523,9 @@ describe("OrchestratorMcpService provider resolution", () => {
             id: "gpt-6",
             label: "Sol",
             options: [
-              { id: "effort", values: ["low", "high"], default: "high" },
-              { id: "fastMode", values: [false, true] },
-              { id: "agent", values: ["build"], default: "build" },
+              { id: "effort", values: ["low", "high"], default: "high", role: "none" },
+              { id: "fastMode", values: [false, true], role: "none" },
+              { id: "agent", values: ["build"], default: "build", role: "none" },
             ],
           },
           { id: "gpt-4" },
@@ -2561,6 +2565,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2665,6 +2670,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -2738,6 +2744,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -2853,6 +2860,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2942,6 +2950,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -2996,6 +3005,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
           dispatch: (command) =>
             Effect.fail(
@@ -3060,6 +3070,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childShell),
@@ -3113,6 +3124,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -3203,6 +3215,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -3312,6 +3325,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
@@ -3430,6 +3444,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ),
               ),
             hasReceipt: () => Ref.get(accepted),
+            hasAcceptedReceipt: () => Ref.get(accepted),
             isProviderInstanceEnabledForProject: () =>
               Ref.get(everyCandidateDisabled).pipe(Effect.map((disabled) => !disabled)),
             assertProviderInstanceEnabled: ({ projectId, instanceId }) =>
@@ -3964,6 +3979,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               getThreadRecords: (threadId) =>
@@ -4964,6 +4980,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadRecords: (threadId) =>
                 Effect.succeed(
@@ -5105,6 +5122,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(
@@ -5218,6 +5236,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -5289,6 +5308,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
@@ -5333,6 +5353,179 @@ describe("OrchestratorMcpService provider resolution", () => {
       assert.equal(error.code, "invalid_request");
       assert.include(error.message, "Unknown option bogus");
     }),
+  );
+
+  it.effect(
+    "shares case-insensitive slug precedence between local target validation, option lookup, and policy evaluation",
+    () =>
+      Effect.gen(function* () {
+        const commands: Array<{ readonly modelSelection?: unknown }> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: codexInstanceId,
+          model: "model-x",
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as { readonly modelSelection?: unknown });
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "1",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-model-y",
+                  effect: "deny",
+                  reason: "Model Y is blocked.",
+                  modelPatterns: ["model-y"],
+                },
+              ],
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+              }),
+              models: [
+                {
+                  slug: "Model-X",
+                  name: "Model X",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [{ id: "optX", label: "Opt X", type: "boolean" }],
+                  },
+                },
+                {
+                  slug: "model-y",
+                  name: "Model Y",
+                  aliases: ["model-x", "y-alias"],
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [{ id: "optY", label: "Opt Y", type: "boolean" }],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          const wrongOptionError = yield* service
+            .delegateTask(scope, {
+              task: "optY belongs to model-y, not Model-X.",
+              target: yield* decodeTarget({ model: "model-x", options: { optY: true } }),
+              mode: "async",
+            })
+            .pipe(Effect.flip);
+          assert.equal(wrongOptionError.code, "invalid_request");
+          assert.include(wrongOptionError.message, "Unknown option optY");
+          assert.equal(commands.length, 0);
+
+          const allowed = yield* service.delegateTask(scope, {
+            task: "optX belongs to Model-X and must not hit deny-model-y.",
+            target: yield* decodeTarget({ model: "model-x", options: { optX: true } }),
+            mode: "async",
+          });
+          assert.equal(allowed.status, "running");
+          assert.equal(commands.length, 1);
+          assert.deepEqual(commands[0]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "Model-X",
+            options: [{ id: "optX", value: true }],
+          });
+
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-model-x",
+                  effect: "deny",
+                  reason: "Model X is blocked.",
+                  modelPatterns: ["Model-X"],
+                },
+              ],
+            },
+          });
+          const denied = yield* service
+            .delegateTask(scope, {
+              task: "Denying Model-X must reject case-variant model-x.",
+              target: yield* decodeTarget({ model: "model-x", options: { optX: true } }),
+              mode: "async",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "capability_denied");
+          assert.include(denied.message, "deny-model-x");
+          assert.equal(commands.length, 1);
+
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "3",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-unrelated",
+                  effect: "deny",
+                  reason: "Unrelated model is blocked.",
+                  modelPatterns: ["unrelated-model"],
+                },
+              ],
+            },
+          });
+          const aliasAllowed = yield* service.delegateTask(scope, {
+            task: "Non-slug alias spelling must be preserved when dispatched.",
+            target: yield* decodeTarget({ model: "y-alias", options: { optY: true } }),
+            mode: "async",
+          });
+          assert.equal(aliasAllowed.status, "running");
+          assert.equal(commands.length, 2);
+          assert.deepEqual(commands[1]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "y-alias",
+            options: [{ id: "optY", value: true }],
+          });
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
+      }),
   );
 
   it.effect(
@@ -5401,6 +5594,1409 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(yield* resolveRuntimeMode("full-access", "inherit", muse), "full-access");
         assert.equal(yield* resolveRuntimeMode("auto", undefined, muse), "approval-required");
       }),
+    );
+  });
+
+  describe("orchestration prelaunch policy", () => {
+    const seatA = ProviderInstanceId.make("seat-alpha");
+    const seatB = ProviderInstanceId.make("seat-beta");
+    const seatAllBlocked = ProviderInstanceId.make("seat-blocked");
+    const otherProjectId = ProjectId.make("project:other");
+    const antigravityDriver = ProviderDriverKind.make("antigravity");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const antigravityWithSuffix: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: antigravityInstanceId,
+        driver: antigravityDriver,
+      }),
+      models: [
+        {
+          slug: "gemini-4-sonnet",
+          name: "Sonnet Fixture",
+          isCustom: false,
+          aliases: ["sonnet-alias"],
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thinking",
+                label: "Thinking",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          slug: "gemini-4-hydrogen",
+          name: "Hydrogen Fixture",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    };
+    const seatAProvider: ServerProvider = {
+      ...providerSnapshot({ instanceId: seatA, driver: codexDriver }),
+      models: [
+        { slug: "blocked-default", name: "Blocked Default", isCustom: false, capabilities: null },
+        { slug: "allowed-alt", name: "Allowed Alt", isCustom: false, capabilities: null },
+      ],
+    };
+    const seatBProvider: ServerProvider = {
+      ...providerSnapshot({ instanceId: seatB, driver: codexDriver }),
+      models: [{ slug: "allowed-beta", name: "Allowed Beta", isCustom: false, capabilities: null }],
+    };
+    const allBlockedProvider: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: seatAllBlocked,
+        driver: ProviderDriverKind.make("custom"),
+      }),
+      models: [{ slug: "only-sonnet", name: "Only Sonnet", isCustom: false, capabilities: null }],
+    };
+    const disabledPlatformProvider: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: ProviderInstanceId.make("disabled-platform"),
+        driver: ProviderDriverKind.make("custom"),
+        enabled: false,
+      }),
+    };
+
+    it.effect(
+      "filters capabilities models and marks policy-denied seats distinct from platform constraints",
+      () =>
+        Effect.gen(function* () {
+          const providers = [
+            antigravityWithSuffix,
+            seatAProvider,
+            seatBProvider,
+            allBlockedProvider,
+            disabledPlatformProvider,
+          ];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+                [seatA]: { driver: codexDriver, enabled: true },
+                [seatB]: { driver: codexDriver, enabled: true },
+                [seatAllBlocked]: { driver: ProviderDriverKind.make("custom"), enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "cap-pol",
+                version: "1",
+                approvalRef: "APR-CAP",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-sonnet",
+                    effect: "deny",
+                    reason: "Blocked fixture model.",
+                    modelPatterns: ["*sonnet*"],
+                  },
+                  {
+                    id: "seat-a-other-only",
+                    effect: "allow_only",
+                    reason: "Seat A restricted to other project.",
+                    providerInstanceIds: [seatA],
+                    projectIds: [otherProjectId],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          const caps = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.capabilities(scope, {});
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDeps))));
+
+          const ag = caps.providers.find((p) => p.providerInstanceId === antigravityInstanceId)!;
+          assert.equal(ag.canRunChildTask, true);
+          assert.deepEqual(
+            ag.models.map((m) => m.id),
+            ["gemini-4-hydrogen"],
+          );
+
+          const a = caps.providers.find((p) => p.providerInstanceId === seatA)!;
+          assert.equal(a.canRunChildTask, false);
+          assert.equal(a.canRunCrossProviderChildTask, false);
+          assert.isTrue(a.constraints.some((c) => c.startsWith("[owner-policy]")));
+          assert.isTrue(a.constraints.some((c) => c.includes("ruleId=seat-a-other-only")));
+
+          const blocked = caps.providers.find((p) => p.providerInstanceId === seatAllBlocked)!;
+          assert.equal(blocked.canRunChildTask, false);
+          assert.deepEqual(blocked.models, []);
+          assert.isTrue(
+            blocked.constraints.some(
+              (c) => c.startsWith("[owner-policy]") && c.includes("All advertised models"),
+            ),
+          );
+
+          const platformDisabled = caps.providers.find(
+            (p) => p.providerInstanceId === ProviderInstanceId.make("disabled-platform"),
+          )!;
+          assert.equal(platformDisabled.canRunChildTask, false);
+          assert.isFalse(platformDisabled.constraints.some((c) => c.startsWith("[owner-policy]")));
+        }),
+    );
+
+    it.effect(
+      "blocks denied targets across delegate_task, create_threads, and schedule_task while preserving fallback, dynamic edits, and replays",
+      () =>
+        Effect.gen(function* () {
+          const dispatched: Array<unknown> = [];
+          const scheduled: Array<ScheduledTaskUpsertInput> = [];
+          const receipts = new Set<string>();
+          const subagents: Array<unknown> = [];
+          let parentModel: { readonly instanceId: ProviderInstanceId; readonly model: string } = {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+          };
+          const providers = [
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            antigravityWithSuffix,
+            seatAProvider,
+            seatBProvider,
+          ];
+          const makeTestLayer = (policyOverride: Parameters<typeof ServerSettings.layerTest>[0]) =>
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: (id) =>
+                  Effect.succeed(
+                    id === parentThreadId
+                      ? parentProjection(subagents, parentModel)
+                      : ({
+                          thread: { id, title: "Child", projectId },
+                          runs: [],
+                          contextTransfers: [],
+                          messages: [],
+                          turnItems: [],
+                          subagents: [],
+                          providerThreads: [],
+                          providerTurns: [],
+                          runtimeRequests: [],
+                        } as unknown as OrchestrationV2ThreadProjection),
+                  ),
+                hasReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+                hasAcceptedReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+                isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                getThreadShell: () => Effect.succeed(null),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    dispatched.push(command);
+                    receipts.add(String(command.commandId));
+                    const cmd = command as {
+                      readonly modelSelection?: {
+                        readonly instanceId: ProviderInstanceId;
+                        readonly model: string;
+                      };
+                    };
+                    const entry = {
+                      id: taskId,
+                      threadId: parentThreadId,
+                      runId: parentRunId,
+                      parentNodeId,
+                      origin: "app_owned",
+                      providerInstanceId: cmd.modelSelection?.instanceId ?? codexInstanceId,
+                      driver: "codex",
+                      childThreadId,
+                      model: cmd.modelSelection?.model ?? "gpt-5.4",
+                      status: "running",
+                      result: null,
+                    };
+                    if (subagents.length === 0) subagents.push(entry);
+                    return {
+                      sequence: dispatched.length,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: entry } }],
+                    } as never;
+                  }),
+              }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [codexInstanceId]: { driver: codexDriver, enabled: true },
+                  [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+                  [seatA]: { driver: codexDriver, enabled: true },
+                  [seatB]: { driver: codexDriver, enabled: true },
+                },
+                ...policyOverride,
+              }),
+              providerRegistryLayer(providers),
+              adapterRegistryLayer(providers.map((p) => p.instanceId)),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: (id) =>
+                  Effect.succeed(
+                    id === projectId
+                      ? Option.some({
+                          id,
+                          workspaceRoot: "/projects/test",
+                          defaultModelSelection: parentModel,
+                        } as unknown as Project)
+                      : Option.none(),
+                  ),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+                list: () => Effect.succeed({ tasks: [] }),
+                upsert: (upsertInput) =>
+                  Effect.sync(() => {
+                    scheduled.push(upsertInput);
+                    return {
+                      task: {
+                        id: ScheduledTaskId.make("st-1"),
+                        ...upsertInput,
+                      } as unknown as ScheduledTask,
+                    };
+                  }),
+              }),
+            );
+
+          const deps = makeTestLayer({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "enf-pol",
+              version: "1",
+              approvalRef: "APR-ENF",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-sonnet",
+                  effect: "deny",
+                  reason: "Blocked fixture model.",
+                  modelPatterns: ["*sonnet*"],
+                },
+                {
+                  id: "deny-blocked-default",
+                  effect: "deny",
+                  reason: "Blocked default model.",
+                  modelPatterns: ["blocked-default"],
+                },
+                {
+                  id: "seat-b-other-only",
+                  effect: "allow_only",
+                  reason: "Seat B restricted to other project.",
+                  providerInstanceIds: [seatB],
+                  projectIds: [otherProjectId],
+                },
+              ],
+            },
+          });
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const settings = yield* ServerSettings.ServerSettingsService;
+
+            // Suffixed Antigravity model matching wildcard deny fails closed with capability_denied.
+            const suffixedErr = yield* service
+              .delegateTask(scope, {
+                task: "check suffix",
+                target: {
+                  providerInstanceId: antigravityInstanceId,
+                  model: "gemini-4-sonnet-medium",
+                },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(suffixedErr.code, "capability_denied");
+            assert.include(suffixedErr.message, "[owner-policy]");
+            assert.include(suffixedErr.message, "ruleId=deny-sonnet");
+
+            // Denied seat/project scope fails closed.
+            const seatErr = yield* service
+              .delegateTask(scope, {
+                task: "check seat",
+                target: { providerInstanceId: seatB },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(seatErr.code, "capability_denied");
+            assert.include(seatErr.message, "ruleId=seat-b-other-only");
+
+            // Switching provider without explicit model skips blocked-default and picks allowed-alt.
+            yield* service.delegateTask(scope, {
+              task: "fallback model",
+              target: { providerInstanceId: seatA },
+              mode: "async",
+            });
+            assert.equal(
+              (dispatched.at(-1) as { modelSelection: { model: string } }).modelSelection.model,
+              "allowed-alt",
+            );
+
+            // Inherited disallowed parent model fails closed.
+            parentModel = { instanceId: antigravityInstanceId, model: "gemini-4-sonnet" };
+            const inheritedErr = yield* service
+              .delegateTask(scope, { task: "inherit blocked", mode: "async" })
+              .pipe(Effect.flip);
+            assert.equal(inheritedErr.code, "capability_denied");
+
+            // Driver-only auto-selection skips policy-blocked seatB and fails capability_denied when all blocked.
+            parentModel = { instanceId: codexInstanceId, model: "gpt-5.4" };
+            const createErr = yield* service
+              .createThreads(scope, {
+                threads: [
+                  {
+                    prompt: "blocked create",
+                    target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+                  },
+                ],
+              })
+              .pipe(Effect.flip);
+            assert.equal(createErr.code, "capability_denied");
+
+            parentModel = { instanceId: antigravityInstanceId, model: "gemini-4-sonnet" };
+            const scheduleErr = yield* service
+              .scheduleTask(scope, {
+                projectId,
+                prompt: "blocked schedule",
+                schedule: { kind: "interval", everyMs: 60_000 } as never,
+              })
+              .pipe(Effect.flip);
+            assert.equal(scheduleErr.code, "capability_denied");
+            assert.equal(scheduled.length, 0);
+
+            // Driver-only auto-selection skips policy-blocked candidates and returns capability_denied when all are blocked.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "2",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-all-codex-driver",
+                    effect: "deny",
+                    reason: "All codex seats blocked.",
+                    drivers: [codexDriver],
+                  },
+                ],
+              },
+            });
+            const allDriverBlockedErr = yield* service
+              .delegateTask(scope, {
+                task: "auto-select blocked",
+                target: { driverKind: codexDriver },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(allDriverBlockedErr.code, "capability_denied");
+            assert.include(allDriverBlockedErr.message, "ruleId=deny-all-codex-driver");
+
+            // Removing rule allows immediately without code changes.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "3",
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            });
+            const acceptedDispatchCount = dispatched.length;
+            yield* service.delegateTask(scope, {
+              task: "now allowed",
+              clientRequestId: "replay-key-1",
+              target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+              mode: "async",
+            });
+            assert.equal(dispatched.length, acceptedDispatchCount + 1);
+
+            // Re-adding the rule still allows replaying the already-accepted clientRequestId delegation.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "4",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "re-added-deny",
+                    effect: "deny",
+                    reason: "Blocked again.",
+                    modelPatterns: ["*sonnet*"],
+                  },
+                ],
+              },
+            });
+            yield* service.delegateTask(scope, {
+              task: "now allowed",
+              clientRequestId: "replay-key-1",
+              target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+              mode: "async",
+            });
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(deps))));
+        }),
+    );
+
+    it.effect(
+      "re-checks policy on create_threads prompt-less replay adding a prompt and on schedule_task replay",
+      () =>
+        Effect.gen(function* () {
+          const receipts = new Set<string>();
+          const dispatchedCommands: Array<{ readonly type: string; readonly commandId: unknown }> =
+            [];
+          type Selection = {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+          };
+          const createdThreads = new Map<
+            string,
+            { readonly id: ThreadId; readonly modelSelection: Selection }
+          >();
+          const scheduledRows: Array<{
+            readonly id: ScheduledTaskId;
+            readonly projectId: ProjectId;
+            readonly modelSelection: Selection;
+            readonly runtimeMode: string;
+            readonly interactionMode: string;
+          }> = [];
+          let parentModel: Selection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+          const providers: ReadonlyArray<ServerProvider> = [
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            {
+              ...providerSnapshot({
+                instanceId: antigravityInstanceId,
+                driver: antigravityDriver,
+              }),
+              models: [
+                {
+                  slug: "gemini-base",
+                  name: "Base Model",
+                  isCustom: false,
+                  capabilities: null,
+                },
+                {
+                  slug: "gemini-base-high",
+                  name: "Base High",
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            },
+          ];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  id === parentThreadId
+                    ? parentProjection([], parentModel)
+                    : ({
+                        thread: {
+                          id,
+                          title: "Created",
+                          projectId,
+                          modelSelection: createdThreads.get(String(id))?.modelSelection ?? {
+                            instanceId: antigravityInstanceId,
+                            model: "gemini-base",
+                          },
+                        },
+                        runs: [],
+                        contextTransfers: [],
+                        messages: [],
+                        turnItems: [],
+                        subagents: [],
+                        providerThreads: [],
+                        providerTurns: [],
+                        runtimeRequests: [],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              hasReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+              hasAcceptedReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: (id) => {
+                const entry = createdThreads.get(String(id));
+                return Effect.succeed(
+                  entry === undefined
+                    ? null
+                    : ({
+                        id: entry.id,
+                        projectId,
+                        modelSelection: entry.modelSelection,
+                        deletedAt: null,
+                      } as never),
+                );
+              },
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatchedCommands.push({ type: command.type, commandId: command.commandId });
+                  receipts.add(String(command.commandId));
+                  if (command.type === "thread.create") {
+                    createdThreads.set(String(command.threadId), {
+                      id: command.threadId,
+                      modelSelection: command.modelSelection,
+                    });
+                  }
+                  return { sequence: dispatchedCommands.length, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "replay-guard-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeedSome({
+                  id,
+                  workspaceRoot: "/projects/test",
+                  defaultModelSelection: parentModel,
+                } as unknown as Project),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+              list: () => Effect.succeed({ tasks: scheduledRows as never }),
+              upsert: (upsertInput) =>
+                Effect.sync(() => {
+                  const id = upsertInput.commandId
+                    ? ScheduledTaskService.scheduledTaskIdForCommand(upsertInput.commandId)
+                    : ScheduledTaskId.make("st-replay-1");
+                  const record = {
+                    id,
+                    projectId: upsertInput.projectId,
+                    modelSelection: upsertInput.modelSelection,
+                    runtimeMode: upsertInput.runtimeMode,
+                    interactionMode: upsertInput.interactionMode,
+                  };
+                  scheduledRows.push(record);
+                  return {
+                    task: {
+                      ...record,
+                      title: upsertInput.title,
+                      prompt: upsertInput.prompt,
+                      enabled: upsertInput.enabled,
+                      schedule: upsertInput.schedule,
+                      threadId: upsertInput.threadId,
+                      workspaceStrategy: upsertInput.workspaceStrategy,
+                      createdBy: upsertInput.createdBy,
+                      creationSource: upsertInput.creationSource,
+                      createdAt: "2026-12-27T00:00:00.000Z",
+                      updatedAt: "2026-12-27T00:00:00.000Z",
+                      nextRunAt: null,
+                      lastRunAt: null,
+                      lastRunStatus: null,
+                      lastRunError: null,
+                      runCount: 0,
+                    } as never,
+                  };
+                }),
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const settings = yield* ServerSettings.ServerSettingsService;
+
+            // Create thread without a prompt while policy allows everything.
+            yield* service.createThreads(scope, {
+              clientRequestId: "ct-promptless-1",
+              threads: [
+                {
+                  target: { providerInstanceId: antigravityInstanceId, model: "gemini-base-high" },
+                },
+              ],
+            });
+            assert.equal(dispatchedCommands.filter((c) => c.type === "message.dispatch").length, 0);
+
+            // Create scheduled task with same clientRequestId before rule is enabled.
+            yield* service.scheduleTask(scope, {
+              projectId,
+              clientRequestId: "sched-replay-1",
+              prompt: "initial schedule",
+              schedule: { kind: "interval", everyMs: 60_000 } as never,
+            });
+            assert.equal(scheduledRows.length, 1);
+
+            // Enable exact deny on base Antigravity slug (no reasoning descriptors).
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "replay-guard-pol",
+                version: "2",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-gemini-base",
+                    effect: "deny",
+                    reason: "Exact base slug denied.",
+                    modelPatterns: ["gemini-base"],
+                  },
+                ],
+              },
+            });
+
+            // Replay create_threads adding prompt -> denied via base family alias, zero message.dispatch.
+            const createReplayErr = yield* service
+              .createThreads(scope, {
+                clientRequestId: "ct-promptless-1",
+                threads: [
+                  {
+                    prompt: "now start denied run",
+                    target: {
+                      providerInstanceId: antigravityInstanceId,
+                      model: "gemini-base-high",
+                    },
+                  },
+                ],
+              })
+              .pipe(Effect.flip);
+            assert.equal(createReplayErr.code, "capability_denied");
+            assert.include(createReplayErr.message, "ruleId=deny-gemini-base");
+            assert.equal(dispatchedCommands.filter((c) => c.type === "message.dispatch").length, 0);
+
+            // Direct delegate_task with advertised legacy suffixed Antigravity model -> denied.
+            const directLegacyErr = yield* service
+              .delegateTask(scope, {
+                task: "legacy suffixed direct",
+                target: { providerInstanceId: antigravityInstanceId, model: "gemini-base-high" },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(directLegacyErr.code, "capability_denied");
+            assert.include(directLegacyErr.message, "ruleId=deny-gemini-base");
+
+            // schedule_task replay attempting to swap model to denied target -> denied.
+            parentModel = { instanceId: antigravityInstanceId, model: "gemini-base-high" };
+            const schedReplayErr = yield* service
+              .scheduleTask(scope, {
+                projectId,
+                clientRequestId: "sched-replay-1",
+                prompt: "swapped schedule",
+                schedule: { kind: "interval", everyMs: 60_000 } as never,
+              })
+              .pipe(Effect.flip);
+            assert.equal(schedReplayErr.code, "capability_denied");
+            assert.equal(scheduledRows.length, 1);
+
+            // Inherited legacy suffixed Antigravity model -> denied.
+            const inheritedLegacyErr = yield* service
+              .delegateTask(scope, {
+                task: "legacy suffixed inherited",
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(inheritedLegacyErr.code, "capability_denied");
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "keeps role-restricted seat enabled in orchestrator_capabilities while enforcing role in delegate_task",
+      () =>
+        Effect.gen(function* () {
+          const dispatched: Array<unknown> = [];
+          const subagents: Array<unknown> = [];
+          const providers: ReadonlyArray<ServerProvider> = [
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            seatAProvider,
+          ];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  id === parentThreadId
+                    ? parentProjection(subagents)
+                    : ({
+                        thread: { id, title: "Child", projectId },
+                        runs: [],
+                        contextTransfers: [],
+                        messages: [],
+                        turnItems: [],
+                        subagents: [],
+                        providerThreads: [],
+                        providerTurns: [],
+                        runtimeRequests: [],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  const entry = {
+                    id: taskId,
+                    threadId: parentThreadId,
+                    runId: parentRunId,
+                    parentNodeId,
+                    origin: "app_owned",
+                    providerInstanceId: seatA,
+                    driver: "codex",
+                    childThreadId,
+                    model: "allowed-alt",
+                    status: "running",
+                    result: null,
+                  };
+                  subagents.push(entry);
+                  return {
+                    sequence: dispatched.length,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: entry } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [seatA]: { driver: codexDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "role-seat-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "seat-a-review-only",
+                    effect: "allow_only",
+                    reason: "Seat A reserved for review role.",
+                    providerInstanceIds: [seatA],
+                    roles: ["review"],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const caps = yield* service.capabilities(scope, {});
+            const a = caps.providers.find((p) => p.providerInstanceId === seatA)!;
+            assert.equal(a.canRunChildTask, true);
+            assert.equal(a.canRunCrossProviderChildTask, true);
+
+            const omittedRoleErr = yield* service
+              .delegateTask(scope, {
+                task: "no role",
+                target: { providerInstanceId: seatA, model: "allowed-alt" },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(omittedRoleErr.code, "capability_denied");
+            assert.include(omittedRoleErr.message, "ruleId=seat-a-review-only");
+
+            const wrongRoleErr = yield* service
+              .delegateTask(scope, {
+                task: "wrong role",
+                role: "implementation",
+                target: { providerInstanceId: seatA, model: "allowed-alt" },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(wrongRoleErr.code, "capability_denied");
+
+            yield* service.delegateTask(scope, {
+              task: "authorized role",
+              role: "review",
+              target: { providerInstanceId: seatA, model: "allowed-alt" },
+              mode: "async",
+            });
+            assert.equal(dispatched.length, 1);
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "emits model aliases in capabilities, matches alias searches, and logs stale warning on warn_only denial",
+      () =>
+        Effect.gen(function* () {
+          const aliasedSeat = ProviderInstanceId.make("seat-aliased");
+          const expiresAt = "1969-12-31T00:00:00.000Z";
+          const logs: Array<unknown> = [];
+          const logger = Logger.make(({ message }) => {
+            logs.push(message);
+          });
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const aliasedProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: aliasedSeat,
+            models: [
+              {
+                slug: "model-canonical",
+                name: "Model Canonical",
+                aliases: ["model-legacy-alias"],
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "model-no-alias",
+                name: "Model No Alias",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, aliasedProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [aliasedSeat]: { driver: codexDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "stale-mcp-deny-pol",
+                version: "4",
+                expiresAt,
+                onExpired: "warn_only",
+                rules: [
+                  {
+                    id: "deny-aliased-model",
+                    effect: "deny",
+                    reason: "Blocked under stale warn_only policy.",
+                    modelPatterns: ["model-legacy-alias"],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            // Search by alias matches canonical model even when policy omits it from catalog or allows it.
+            const caps = yield* service.capabilities(scope, { search: "model-legacy-alias" });
+            const deniedProvider = caps.providers.find(
+              (provider) => provider.providerInstanceId === aliasedSeat,
+            )!;
+            assert.deepEqual(deniedProvider.models, []);
+
+            // With policy disabled, capabilities emits aliases only when present.
+            const settings = yield* ServerSettings.ServerSettingsService;
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            });
+            const unfiltered = yield* service.capabilities(scope, { search: "model-legacy-alias" });
+            const found = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === aliasedSeat,
+            )!;
+            assert.deepEqual(
+              found.models.map((model) => ({ id: model.id, aliases: model.aliases })),
+              [{ id: "model-canonical", aliases: ["model-legacy-alias"] }],
+            );
+            const all = yield* service.capabilities(scope, {});
+            const noAlias = all.providers
+              .find((provider) => provider.providerInstanceId === aliasedSeat)!
+              .models.find((model) => model.id === "model-no-alias")!;
+            assert.isUndefined(noAlias.aliases);
+
+            // Expired warn_only policy that DENIES delegateTask still emits stale warning.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "stale-mcp-deny-pol",
+                version: "4",
+                expiresAt,
+                onExpired: "warn_only",
+                rules: [
+                  {
+                    id: "deny-aliased-model",
+                    effect: "deny",
+                    reason: "Blocked under stale warn_only policy.",
+                    modelPatterns: ["model-legacy-alias"],
+                  },
+                ],
+              },
+            });
+            logs.length = 0;
+            const err = yield* service
+              .delegateTask(scope, {
+                task: "Should fail and warn",
+                target: { providerInstanceId: aliasedSeat, model: "model-canonical" },
+                mode: "async",
+              })
+              .pipe(Effect.flip, Effect.provide(Logger.layer([logger])));
+            assert.equal(err.code, "capability_denied");
+            const staleLogs = logs.filter(
+              (entry) =>
+                Array.isArray(entry) && entry[0] === "orchestration-prelaunch-policy.stale",
+            );
+            assert.isAtLeast(staleLogs.length, 1);
+            assert.deepEqual((staleLogs[0] as ReadonlyArray<unknown>)[1], {
+              policyId: "stale-mcp-deny-pol",
+              policyVersion: "4",
+              expiresAt,
+              surface: "resolve_target",
+              providerInstanceId: aliasedSeat,
+              model: "model-canonical",
+              projectId,
+            });
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "ranks exact slug and exact alias matches ahead of substring matches beyond the 8-model limit",
+      () =>
+        Effect.gen(function* () {
+          const crowdedSeat = ProviderInstanceId.make("seat-crowded");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const crowdedProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: crowdedSeat,
+            models: [
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `needle-variant-${index}`,
+                name: `Needle Variant ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "needle-name-match",
+                name: "needle",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "canonical-alias-holder",
+                name: "Canonical Alias Holder",
+                aliases: ["needle"],
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "needle",
+                name: "Exact Slug Target",
+                aliases: ["needle-exact-alias"],
+                isCustom: false,
+                capabilities: null,
+              },
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `alias-tag-variant-${index}`,
+                name: `Alias Tag Variant ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "alias-canonical-target",
+                name: "Alias Canonical Target",
+                aliases: ["alias-tag"],
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, crowdedProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [crowdedSeat]: { driver: codexDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const slugCaps = yield* service.capabilities(scope, { search: "needle" });
+            const slugModels = slugCaps.providers
+              .find((provider) => provider.providerInstanceId === crowdedSeat)!
+              .models.map((model) => model.id);
+            assert.deepEqual(slugModels.slice(0, 3), [
+              "needle",
+              "canonical-alias-holder",
+              "needle-name-match",
+            ]);
+
+            const aliasCaps = yield* service.capabilities(scope, { search: "alias-tag" });
+            const aliasModels = aliasCaps.providers
+              .find((provider) => provider.providerInstanceId === crowdedSeat)!
+              .models.map((model) => model.id);
+            assert.equal(aliasModels[0], "alias-canonical-target");
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "ranks exact slug and alias matches on provider-word queries within the 8-model cap",
+      () =>
+        Effect.gen(function* () {
+          const agDriver = ProviderDriverKind.make("antigravity");
+          const agWorkSeat = ProviderInstanceId.make("ag-work");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const agWorkProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: agWorkSeat,
+            driver: agDriver,
+            displayName: "ag-work",
+            models: [
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `filler-${index}`,
+                name: `Filler ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "work",
+                name: "Legacy Work Target",
+                isLegacy: true,
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "canonical-ag-work-alias",
+                name: "Canonical Alias Target",
+                aliases: ["ag-work"],
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, agWorkProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [agWorkSeat]: { driver: agDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const workCaps = yield* service.capabilities(scope, { search: "work" });
+            const workProvider = workCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.equal(workProvider.models.length, 8);
+            assert.equal(workProvider.omittedModels, 4);
+            assert.equal(workProvider.models[0]?.id, "work");
+
+            const aliasCaps = yield* service.capabilities(scope, { search: "ag-work" });
+            const aliasProvider = aliasCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.equal(aliasProvider.models.length, 8);
+            assert.equal(aliasProvider.omittedModels, 4);
+            assert.equal(aliasProvider.models[0]?.id, "canonical-ag-work-alias");
+
+            const nonExactCaps = yield* service.capabilities(scope, { search: "ag" });
+            const nonExactProvider = nonExactCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.deepEqual(
+              nonExactProvider.models.map((model) => model.id),
+              Array.from({ length: 8 }, (_, index) => `filler-${index}`),
+            );
+            assert.equal(nonExactProvider.omittedModels, 4);
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "emits catalogFiltered only when hiddenModels or policy removes an exact slug or alias match",
+      () =>
+        Effect.gen(function* () {
+          const agDriver = ProviderDriverKind.make("antigravity");
+          const hiddenSeat = ProviderInstanceId.make("ag-hidden-seat");
+          const policySeat = ProviderInstanceId.make("ag-policy-seat");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const hiddenProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: hiddenSeat,
+            driver: agDriver,
+            models: [
+              {
+                slug: "visible-other",
+                name: "Visible Other",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "hidden-target",
+                name: "Hidden Target",
+                aliases: ["hidden-target-alias"],
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const policyProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: policySeat,
+            driver: agDriver,
+            models: [
+              {
+                slug: "visible-allowed",
+                name: "Visible Allowed",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "policy-blocked-model",
+                name: "Policy Blocked Model",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, hiddenProvider, policyProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [hiddenSeat]: { driver: agDriver, enabled: true },
+                [policySeat]: { driver: agDriver, enabled: true },
+              },
+              providerModelPreferences: {
+                [hiddenSeat]: { hiddenModels: ["hidden-target"], modelOrder: [] },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "catalog-filtered-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-policy-blocked",
+                    effect: "deny",
+                    reason: "Blocked by policy.",
+                    modelPatterns: ["policy-blocked-model"],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const unfiltered = yield* service.capabilities(scope, {});
+            const unfilteredHidden = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === hiddenSeat,
+            )!;
+            const unfilteredPolicy = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === policySeat,
+            )!;
+            assert.equal(unfilteredHidden.catalogFiltered, true);
+            assert.isUndefined(unfilteredHidden.omittedModels);
+            assert.equal(unfilteredPolicy.catalogFiltered, true);
+
+            const matchHidden = yield* service.capabilities(scope, { search: "hidden-target" });
+            assert.equal(
+              matchHidden.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
+                .catalogFiltered,
+              true,
+            );
+            assert.equal(
+              matchHidden.providers.find((provider) => provider.providerInstanceId === policySeat)!
+                .catalogFiltered,
+              false,
+            );
+
+            const matchHiddenAlias = yield* service.capabilities(scope, {
+              search: "hidden-target-alias",
+            });
+            assert.equal(
+              matchHiddenAlias.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+              true,
+            );
+            assert.equal(
+              matchHiddenAlias.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
+              false,
+            );
+
+            const matchHiddenSubstring = yield* service.capabilities(scope, { search: "hidden" });
+            assert.equal(
+              matchHiddenSubstring.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+              false,
+            );
+
+            const matchPolicy = yield* service.capabilities(scope, {
+              search: "policy-blocked-model",
+            });
+            assert.equal(
+              matchPolicy.providers.find((provider) => provider.providerInstanceId === policySeat)!
+                .catalogFiltered,
+              true,
+            );
+            assert.equal(
+              matchPolicy.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
+                .catalogFiltered,
+              false,
+            );
+
+            const matchPolicySubstring = yield* service.capabilities(scope, {
+              search: "policy-blocked",
+            });
+            assert.equal(
+              matchPolicySubstring.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
+              false,
+            );
+
+            const matchVisibleHidden = yield* service.capabilities(scope, {
+              search: "visible-other",
+            });
+            assert.equal(
+              matchVisibleHidden.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+              false,
+            );
+
+            const matchVisiblePolicy = yield* service.capabilities(scope, {
+              search: "visible-allowed",
+            });
+            assert.equal(
+              matchVisiblePolicy.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
+              false,
+            );
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
     );
   });
 });
@@ -6107,5 +7703,239 @@ describe("OrchestratorMcpService thread stop", () => {
         assert.deepEqual(yield* interruptMessages(childThreadId), [stop.message]);
       }).pipe(Effect.provide(layerTest));
     }),
+  );
+
+  it.effect(
+    "sendToThread enforces prelaunch policy with reasoning options and replays accepted receipts",
+    () =>
+      Effect.gen(function* () {
+        const targetId = ThreadId.make("thread:send-policy-target");
+        const seatId = ProviderInstanceId.make("codex");
+        const targetShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(targetId),
+          modelSelection: {
+            instanceId: seatId,
+            model: "base-model",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+        };
+        const targetProjection = idleThreadProjection(targetShell);
+        const client: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:send-policy"),
+          requestNamespace: "client:send-policy",
+          thread: undefined,
+          client: { sessionId: "send-policy", label: "Test Client", access: "full-access" },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+          linkedEnvironments: false,
+        };
+        const sent = yield* Ref.make(0);
+        const accepted = yield* Ref.make(false);
+        const receiptStatus = yield* Ref.make<"accepted" | "rejected">("accepted");
+        const receiptThreadId = yield* Ref.make<ThreadId>(targetId);
+        const dispatchDenial = yield* Ref.make<string | undefined>(undefined);
+        const provider: ServerProvider = {
+          instanceId: seatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-12-27T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-model",
+              name: "Base Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const settingsLayer = ServerSettings.layerTest({
+          providerInstances: {
+            [seatId]: { driver: "codex", enabled: true },
+          },
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "send-policy-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        const sendResult = {
+          run: { id: RunId.make("run:send-policy-ok"), status: "queued" },
+          delivery: "queued",
+        } as never;
+        const testLayer = layerOrchestratorService.pipe(
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(id === targetId ? targetShell : null),
+                getProjectThreadRecords: () => Effect.succeed(targetProjection),
+                hasReceipt: () => Ref.get(accepted),
+                hasAcceptedReceipt: (_commandId, threadId) =>
+                  Effect.all([
+                    Ref.get(accepted),
+                    Ref.get(receiptStatus),
+                    Ref.get(receiptThreadId),
+                  ]).pipe(
+                    Effect.map(
+                      ([exists, status, recordedThreadId]) =>
+                        exists && status === "accepted" && recordedThreadId === threadId,
+                    ),
+                  ),
+                sendToThread: () =>
+                  Ref.get(dispatchDenial).pipe(
+                    Effect.flatMap((denial) =>
+                      denial !== undefined
+                        ? Effect.fail({
+                            _tag: "OrchestratorDispatchError",
+                            commandId: CommandId.make("cmd:raced-send"),
+                            commandType: "message.dispatch",
+                            cause: denial,
+                          } as never)
+                        : Ref.update(sent, (count) => count + 1).pipe(Effect.as(sendResult)),
+                    ),
+                  ),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([seatId]),
+              }),
+              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          const denied = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "blocked send",
+              clientRequestId: "send-policy-req-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 0);
+
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          });
+          const allowed = yield* mcp.sendToThread(client, {
+            threadId: targetId,
+            message: "allowed send",
+            clientRequestId: "send-policy-req-2",
+          });
+          assert.equal(allowed.status, "queued");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          yield* Ref.set(accepted, true);
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "3",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-high-suffix",
+                  effect: "deny",
+                  reason: "High variants are blocked.",
+                  modelPatterns: ["*-high"],
+                },
+              ],
+            },
+          });
+          // A rejected receipt must not bypass preflight policy.
+          yield* Ref.set(receiptStatus, "rejected");
+          yield* Ref.set(receiptThreadId, targetId);
+          const rejectedReplay = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "allowed send",
+              clientRequestId: "send-policy-req-2",
+            })
+            .pipe(Effect.flip);
+          assert.equal(rejectedReplay.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          // An accepted receipt recorded for another thread must not bypass preflight policy.
+          yield* Ref.set(receiptStatus, "accepted");
+          yield* Ref.set(receiptThreadId, ThreadId.make("other-thread-id"));
+          const wrongThreadReplay = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "allowed send",
+              clientRequestId: "send-policy-req-2",
+            })
+            .pipe(Effect.flip);
+          assert.equal(wrongThreadReplay.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          // A matching accepted receipt allows idempotent replay.
+          yield* Ref.set(receiptStatus, "accepted");
+          yield* Ref.set(receiptThreadId, targetId);
+          const replayed = yield* mcp.sendToThread(client, {
+            threadId: targetId,
+            message: "allowed send",
+            clientRequestId: "send-policy-req-2",
+          });
+          assert.equal(replayed.status, "queued");
+          assert.equal(yield* Ref.get(sent), 2);
+
+          // Dispatch-time policy denial after preflight maps to capability_denied.
+          yield* Ref.set(accepted, false);
+          yield* Ref.set(
+            dispatchDenial,
+            "[owner-policy] Owner prelaunch policy denied launch (ruleId=deny-high-suffix, effect=deny): Raced switch.",
+          );
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "4",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          });
+          const racedDenial = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "raced send",
+              clientRequestId: "send-policy-req-3",
+            })
+            .pipe(Effect.flip);
+          assert.equal(racedDenial.code, "capability_denied");
+          assert.include(racedDenial.message, "[owner-policy]");
+          assert.equal(yield* Ref.get(sent), 2);
+        }).pipe(Effect.provide(testLayer));
+      }),
   );
 });

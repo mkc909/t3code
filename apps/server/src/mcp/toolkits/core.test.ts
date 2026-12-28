@@ -92,6 +92,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(ServerSettings.layerTest()),
   // Tool analytics read the registry whenever one is present.
   Layer.provide(
     Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -557,6 +558,7 @@ const historyReads = (
     getMessagesById: () =>
       Effect.succeed(new Map(queued === undefined ? [] : [["message:queued", queued]]) as never),
     hasReceipt: () => Effect.succeed(false),
+    hasAcceptedReceipt: () => Effect.succeed(false),
     dispatch: (command) =>
       Effect.sync(() => queued?.dispatched.push(command)).pipe(Effect.as({ sequence: 1 } as never)),
   });
@@ -939,6 +941,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
@@ -1113,6 +1116,124 @@ it.effect("only a full-access client may change a thread's own agent mode", () =
   ),
 );
 
+it.effect("t3_thread_configure blocks switching a thread to a policy-denied target", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const dispatchedModels: Array<unknown> = [];
+    const configure = (model: string) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "policy-thread",
+            modelSelection: { instanceId: "seat-alpha", model },
+          },
+        })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: ThreadId.make("policy-thread"),
+                  projectId: ProjectId.make("project-1"),
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("policy-thread"),
+                    projectId: ProjectId.make("project-1"),
+                    providerInstanceId: ProviderInstanceId.make("seat-alpha"),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("seat-alpha"),
+                      model: "allowed-alt",
+                    },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never),
+              dispatch: (command: { readonly modelSelection?: unknown }) =>
+                Effect.sync(() => {
+                  dispatchedModels.push(command.modelSelection);
+                  return { sequence: 1 } as never;
+                }),
+            } as never),
+          ),
+        );
+
+    const denied = yield* configure("blocked-sonnet");
+    expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
+    expect(dispatchedModels).toEqual([]);
+
+    const allowed = yield* configure("allowed-alt");
+    expect(allowed.isError).toBe(false);
+    expect(dispatchedModels).toHaveLength(1);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(
+          ServerSettings.layerTest({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "cfg-pol",
+              version: "1",
+              approvalRef: "APR-CFG",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-sonnet",
+                  effect: "deny",
+                  reason: "Blocked fixture model.",
+                  modelPatterns: ["*sonnet*"],
+                },
+              ],
+            },
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              {
+                instanceId: ProviderInstanceId.make("seat-alpha"),
+                driver: ProviderDriverKind.make("codex"),
+                enabled: true,
+                installed: true,
+                version: "test",
+                status: "ready",
+                auth: { status: "authenticated" },
+                checkedAt: "2026-12-27T00:00:00.000Z",
+                models: [
+                  { slug: "blocked-sonnet", name: "Blocked", isCustom: false, capabilities: null },
+                  { slug: "allowed-alt", name: "Allowed", isCustom: false, capabilities: null },
+                ],
+                slashCommands: [],
+                skills: [],
+              },
+            ]),
+          }),
+        ),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
+
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1257,6 +1378,7 @@ it.effect.each([
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
@@ -1297,6 +1419,7 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
@@ -1603,6 +1726,10 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
@@ -1685,6 +1812,10 @@ it.effect.each([
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -1773,6 +1904,454 @@ it.effect(
           Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
           Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
           Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure fails closed on driver-scoped deny and allow_only rules when instanceId driver is unresolved",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const dispatchedModels: Array<unknown> = [];
+      const configure = (instanceId: string, model: string) =>
+        server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: {
+              threadId: "unknown-driver-thread",
+              modelSelection: { instanceId, model },
+            },
+          })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(
+              ThreadManagement.ThreadManagementService,
+              ThreadManagement.ThreadManagementService.of({
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: ThreadId.make("unknown-driver-thread"),
+                    projectId: ProjectId.make("project-other"),
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  } as never),
+                getProjectThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: ThreadId.make("unknown-driver-thread"),
+                      projectId: ProjectId.make("project-other"),
+                      providerInstanceId: ProviderInstanceId.make("known-seat"),
+                      modelSelection: {
+                        instanceId: ProviderInstanceId.make("known-seat"),
+                        model: "allowed-model",
+                      },
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                      deletedAt: null,
+                    },
+                  } as never),
+                dispatch: (command: { readonly modelSelection?: unknown }) =>
+                  Effect.sync(() => {
+                    dispatchedModels.push(command.modelSelection);
+                    return { sequence: 1 } as never;
+                  }),
+              } as never),
+            ),
+          );
+
+      const deniedByDriverRule = yield* configure("mystery-seat", "any-model");
+      expect(declaredFailure(deniedByDriverRule)).toMatchObject({ code: "capability_denied" });
+      expect(JSON.stringify(deniedByDriverRule.content)).toContain("Driver could not be resolved");
+      expect(dispatchedModels).toEqual([]);
+
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "cfg-driver-pol",
+          version: "2",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "allow-only-project-1",
+              effect: "allow_only",
+              reason: "Restricted driver scope.",
+              drivers: [ProviderDriverKind.make("codex")],
+              projectIds: [ProjectId.make("project-1")],
+            },
+          ],
+        },
+      });
+      const deniedByAllowOnly = yield* configure("mystery-seat", "any-model");
+      expect(declaredFailure(deniedByAllowOnly)).toMatchObject({ code: "capability_denied" });
+      expect(JSON.stringify(deniedByAllowOnly.content)).toContain("Driver could not be resolved");
+      expect(dispatchedModels).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provideMerge(
+            ServerSettings.layerTest({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "cfg-driver-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-codex-driver",
+                    effect: "deny",
+                    reason: "Blocked driver.",
+                    drivers: [ProviderDriverKind.make("codex")],
+                  },
+                ],
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          ),
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "t3_thread_send_attachments enforces prelaunch policy on the target thread model and options",
+  () => {
+    const stored = ChatImageAttachment.make({
+      type: "image",
+      id: "policy-image",
+      name: "policy.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    });
+    const seatId = ProviderInstanceId.make("codex");
+    const targetShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(sendTargetId),
+      modelSelection: {
+        instanceId: seatId,
+        model: "base-model",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    };
+    const sends: Array<ThreadId> = [];
+    const settingsLayer = ServerSettings.layerTest({
+      providerInstances: {
+        [seatId]: { driver: "codex", enabled: true },
+      },
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "attachment-send-pol",
+        version: "1",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "deny-high-effort",
+            effect: "deny",
+            reason: "High effort models are blocked.",
+            modelPatterns: ["*-high"],
+          },
+        ],
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const callSend = () =>
+        server
+          .callTool({
+            name: "t3_thread_send_attachments",
+            arguments: {
+              threadId: sendTargetId,
+              message: "See attachment.",
+              attachments: [stored],
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const denied = yield* callSend();
+      expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "attachment-send-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          }),
+        ),
+      );
+      const allowed = yield* callSend();
+      expect(allowed.isError).toBe(false);
+      expect(sends).toEqual([sendTargetId]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: seatId,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-12-27T00:00:00.000Z",
+                  models: [
+                    {
+                      slug: "base-model",
+                      name: "Base Model",
+                      isCustom: false,
+                      capabilities: null,
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === sendTargetId ? targetShell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(targetShell),
+                  messages: [{ attachments: [stored] }],
+                } as never),
+              sendToThread: (input) =>
+                Effect.sync(() => {
+                  sends.push(input.threadId);
+                  return {
+                    message: { attachments: input.attachments },
+                    run: { id: RunId.make("run:attachment-allowed"), status: "queued" },
+                    delivery: "queued",
+                  } as never;
+                }),
+            }),
+          ),
+          Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+          Layer.provide(
+            DocumentText.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provide(NodeCrypto.layer),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments resolves project-root provider snapshot for root threads and maps dispatch-time policy denials",
+  () => {
+    const stored = ChatImageAttachment.make({
+      type: "image",
+      id: "policy-root-image",
+      name: "policy-root.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    });
+    const seatId = ProviderInstanceId.make("codex");
+    const projectRoot = "/workspace/project-root-snapshot";
+    const targetShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(sendTargetId),
+      worktreePath: null,
+      modelSelection: {
+        instanceId: seatId,
+        model: "workspace-only-model",
+        options: [{ id: "depth_mode", value: "high" }],
+      },
+    };
+    const sends: Array<ThreadId> = [];
+    let dispatchErrorMessage: string | undefined;
+    const settingsLayer = ServerSettings.layerTest({
+      providerInstances: {
+        [seatId]: { driver: "codex", enabled: true },
+      },
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "attachment-root-pol",
+        version: "1",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "deny-high-workspace",
+            effect: "deny",
+            reason: "High workspace variant blocked.",
+            modelPatterns: ["workspace-only-model-high"],
+          },
+        ],
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const callSend = () =>
+        server
+          .callTool({
+            name: "t3_thread_send_attachments",
+            arguments: {
+              threadId: sendTargetId,
+              message: "See root attachment.",
+              attachments: [stored],
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Root thread resolves custom reasoning option from the project workspace root snapshot.
+      const deniedFromRootSnapshot = yield* callSend();
+      expect(declaredFailure(deniedFromRootSnapshot)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+
+      // Dispatch-time policy refusal after preflight maps to capability_denied.
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "attachment-root-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          }),
+        ),
+      );
+      dispatchErrorMessage =
+        "[owner-policy] Owner prelaunch policy denied launch (ruleId=deny-high-workspace, effect=deny): Raced model switch.";
+      const deniedAtDispatch = yield* callSend();
+      expect(declaredFailure(deniedAtDispatch)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (projectId) =>
+                Effect.succeedSome({
+                  id: projectId,
+                  workspaceRoot: projectRoot,
+                } as never),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: seatId,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-12-27T00:00:00.000Z",
+                  models: [],
+                  workspaceSnapshots: [
+                    {
+                      cwd: projectRoot,
+                      checkedAt: "2026-12-27T00:00:00.000Z",
+                      slashCommands: [],
+                      skills: [],
+                      models: [
+                        {
+                          slug: "workspace-only-model",
+                          name: "Workspace Only Model",
+                          isCustom: false,
+                          capabilities: {
+                            optionDescriptors: [
+                              {
+                                id: "depth_mode",
+                                label: "Depth Mode",
+                                type: "select",
+                                role: "reasoning",
+                                options: [{ id: "high", label: "High" }],
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === sendTargetId ? targetShell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(targetShell),
+                  messages: [{ attachments: [stored] }],
+                } as never),
+              sendToThread: (input) =>
+                dispatchErrorMessage !== undefined
+                  ? Effect.fail({
+                      _tag: "OrchestratorDispatchError",
+                      commandId: input.commandId,
+                      commandType: "message.dispatch",
+                      cause: dispatchErrorMessage,
+                    } as never)
+                  : Effect.sync(() => {
+                      sends.push(input.threadId);
+                      return {
+                        message: { attachments: input.attachments },
+                        run: { id: RunId.make("run:attachment-root-allowed"), status: "queued" },
+                        delivery: "queued",
+                      } as never;
+                    }),
+            }),
+          ),
+          Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+          Layer.provide(
+            DocumentText.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provide(NodeCrypto.layer),
         ),
       ),
     );

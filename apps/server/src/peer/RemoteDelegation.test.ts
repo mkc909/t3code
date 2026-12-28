@@ -9,6 +9,8 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
+  type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpFailure,
   type OrchestratorMcpThreadReadInput,
   ProjectId,
   ProviderDriverKind,
@@ -28,6 +30,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -107,6 +110,7 @@ interface BoxThread {
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
+  readonly delegatedRole: Ref.Ref<string | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
   /** The first message the thread there was launched with. */
@@ -167,6 +171,7 @@ const makeBoxThread = Effect.gen(function* () {
       null,
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
+    delegatedRole: yield* Ref.make<string | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
     message: yield* Ref.make<string | null>(null),
     status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
@@ -232,8 +237,12 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread) => {
-  return servePeer(box, boxToolkitLayer(thread));
+const serveBox = (
+  thread: BoxThread,
+  providers: ReadonlyArray<ServerProvider> = [boxClaude],
+  settingsOverride?: Parameters<typeof ServerSettings.layerTest>[0],
+) => {
+  return servePeer(box, boxToolkitLayer(thread, providers, settingsOverride));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -241,7 +250,11 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread) => {
+const boxToolkitLayer = (
+  thread: BoxThread,
+  providers: ReadonlyArray<ServerProvider> = [boxClaude],
+  settingsOverride?: Parameters<typeof ServerSettings.layerTest>[0],
+) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -295,6 +308,8 @@ const boxToolkitLayer = (thread: BoxThread) => {
     });
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
+    hasReceipt: () => Effect.succeed(false),
+    hasAcceptedReceipt: () => Effect.succeed(false),
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
     getRunCount: (threadId) =>
@@ -595,12 +610,12 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([boxClaude]),
+        getProviders: Effect.succeed(providers),
       }),
     ),
     Layer.provide(
       Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed([boxClaude.instanceId]),
+        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
       }),
     ),
     Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -618,7 +633,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerSettings.layerTest(settingsOverride)),
     Layer.provide(NodeServices.layer),
   );
 };
@@ -676,6 +691,12 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** Optionally intercepts remote `orchestrator_capabilities` calls for truncation tests. */
+  interceptCapabilities?: (
+    input: { readonly search?: string | undefined },
+    next: () => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
+  ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
+  localProviders: ReadonlyArray<ServerProvider> = [],
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -705,6 +726,12 @@ const makeLaptop = (
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
           Layer.provide(
+            Layer.succeed(
+              ServerSettings.ServerSettingsService,
+              Context.get(linking, ServerSettings.ServerSettingsService),
+            ),
+          ),
+          Layer.provide(
             Layer.effect(
               ThreadManagement.ThreadManagementService,
               Effect.gen(function* () {
@@ -717,7 +744,28 @@ const makeLaptop = (
               }),
             ),
           ),
-          Layer.provideMerge(PeerForwarding.layer),
+          Layer.provideMerge(
+            interceptCapabilities === undefined
+              ? PeerForwarding.layer
+              : Layer.effect(
+                  PeerForwarding.PeerForwarding,
+                  Effect.gen(function* () {
+                    const forwarding = yield* PeerForwarding.PeerForwarding;
+                    const call: typeof forwarding.call = (scope, tool, environmentId, input) =>
+                      tool.name === "orchestrator_capabilities"
+                        ? (interceptCapabilities(
+                            input as { readonly search?: string | undefined },
+                            () =>
+                              forwarding.call(scope, tool, environmentId, input) as Effect.Effect<
+                                OrchestratorMcpCapabilitiesResult,
+                                OrchestratorMcpFailure
+                              >,
+                          ) as never)
+                        : forwarding.call(scope, tool, environmentId, input);
+                    return { ...forwarding, call };
+                  }),
+                ).pipe(Layer.provideMerge(PeerForwarding.layer)),
+          ),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({
               // A cold enrichment cache: the project itself reports no identity yet.
@@ -745,7 +793,9 @@ const makeLaptop = (
       Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(layerThreads),
       Layer.provide(
-        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(localProviders),
+        }),
       ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -2852,4 +2902,2525 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation enforces local prelaunch policy before forwarding and forwards task role to peer",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        yield* b.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "box-role-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "box-review-only",
+                effect: "allow_only",
+                reason: "Peer requires review role.",
+                drivers: [ProviderDriverKind.make("claudeAgent")],
+                roles: ["review"],
+              },
+            ],
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // Local denial stops remote delegation before forwarding to peer.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "local-remote-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-remote-impl",
+                effect: "deny",
+                reason: "Local policy blocks implementation role.",
+                roles: ["implementation"],
+              },
+            ],
+          },
+        });
+        const locallyDenied = yield* a.call("delegate_task", {
+          task: "Blocked locally.",
+          role: "implementation",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(locallyDenied.isError).toBe(true);
+        expect(JSON.stringify(locallyDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(locallyDenied.content)).toContain("deny-remote-impl");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Allowed locally, peer receives delegatedRole: "review" and permits it.
+        const allowed = yield* a.call("delegate_task", {
+          task: "Allowed review.",
+          role: "review",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+
+        // Locally allowed role ("design") is rejected by peer's role-scoped policy via delegatedRole.
+        const peerDenied = yield* a.call("delegate_task", {
+          task: "Denied by peer role rule.",
+          role: "design",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        });
+        expect(peerDenied.isError, JSON.stringify(peerDenied)).toBe(true);
+        expect(JSON.stringify(peerDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(peerDenied.content)).toContain("box-review-only");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation blocks advertised aliases, omitted catalog models, and omitted antigravity base families",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const antigravityBoxProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-box"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            ...Array.from({ length: 8 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "alias-canonical",
+              name: "Alias Canonical",
+              aliases: ["legacy-alias-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "base-family",
+              name: "Base Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "base-family-high",
+              name: "Base Family High",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [antigravityBoxProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // Rule targets the advertised alias of an omitted (>8-model capped) remote model.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-alias-omitted-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-remote-alias",
+                effect: "deny",
+                reason: "Remote alias blocked.",
+                modelPatterns: ["legacy-alias-name"],
+              },
+              {
+                id: "deny-remote-base-family",
+                effect: "deny",
+                reason: "Remote base family blocked.",
+                modelPatterns: ["base-family"],
+              },
+            ],
+          },
+        });
+
+        const aliasDenied = yield* a.call("delegate_task", {
+          task: "Blocked via omitted alias.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "alias-canonical",
+          },
+        });
+        expect(aliasDenied.isError).toBe(true);
+        expect(JSON.stringify(aliasDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(aliasDenied.content)).toContain("deny-remote-alias");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        const omittedIdDenied = yield* a.call("delegate_task", {
+          task: "Blocked via omitted antigravity base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "base-family-high",
+          },
+        });
+        expect(omittedIdDenied.isError).toBe(true);
+        expect(JSON.stringify(omittedIdDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(omittedIdDenied.content)).toContain("deny-remote-base-family");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Also match when caller requests the omitted alias directly and rule targets canonical slug.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-canonical-from-alias-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-canonical-slug",
+                effect: "deny",
+                reason: "Canonical slug blocked.",
+                modelPatterns: ["alias-canonical"],
+              },
+            ],
+          },
+        });
+        const canonicalDenied = yield* a.call("delegate_task", {
+          task: "Blocked via canonical slug from alias.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "legacy-alias-name",
+          },
+        });
+        expect(canonicalDenied.isError).toBe(true);
+        expect(JSON.stringify(canonicalDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(canonicalDenied.content)).toContain("deny-canonical-slug");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("remote delegation prioritizes exact match beyond >8 competing substring results", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const crowdedProvider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("ag-crowded"),
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-09-13T00:00:00.000Z",
+        models: [
+          ...Array.from({ length: 10 }, (_, index) => ({
+            slug: `target-variant-${index}`,
+            name: `Target Variant ${index}`,
+            isCustom: false,
+            capabilities: null,
+          })),
+          {
+            slug: "target",
+            name: "Target Exact",
+            aliases: ["target-blocked-alias"],
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, [crowdedProvider]);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "crowded-exact-rank-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-target-alias",
+              effect: "deny",
+              reason: "Exact match alias blocked.",
+              modelPatterns: ["target-blocked-alias"],
+            },
+          ],
+        },
+      });
+      const denied = yield* a.call("delegate_task", {
+        task: "Should recover target alias ahead of competing substrings.",
+        mode: "async",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: crowdedProvider.instanceId,
+          model: "target",
+        },
+      });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("capability_denied");
+      expect(JSON.stringify(denied.content)).toContain("deny-target-alias");
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a truncated peer search omits the target model identity",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const truncatedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-truncated"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: Array.from({ length: 10 }, (_, index) => ({
+            slug: `filler-${index}`,
+            name: `Filler ${index}`,
+            isCustom: false,
+            capabilities: null,
+          })),
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [truncatedProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((result) =>
+              input.search === undefined
+                ? result
+                : {
+                    ...result,
+                    providers: result.providers.map((provider) =>
+                      provider.providerInstanceId === truncatedProvider.instanceId
+                        ? { ...provider, models: [], omittedModels: 4 }
+                        : provider,
+                    ),
+                  },
+            ),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "truncated-fail-closed-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked alias.",
+                modelPatterns: ["some-blocked-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed on truncated peer search.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: truncatedProvider.instanceId,
+            model: "unconfirmed-target",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-blocked-alias");
+        expect(JSON.stringify(denied.content)).toContain("truncated");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation resolves longest Antigravity prefix even when a shorter prefix is visible",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const antigravityPrefixProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-prefix"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family",
+              name: "Shorter Visible Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            ...Array.from({ length: 8 }, (_, index) => ({
+              slug: `filler-prefix-${index}`,
+              name: `Filler Prefix ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "family-v2",
+              name: "Longer Omitted Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-v2-high",
+              name: "Longer Variant High",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [antigravityPrefixProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "longest-prefix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-family-v2",
+                effect: "deny",
+                reason: "Longer prefix family blocked.",
+                modelPatterns: ["family-v2"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should not stop at shorter visible prefix.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityPrefixProvider.instanceId,
+            model: "family-v2-high",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-family-v2");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("remote delegation caps Antigravity prefix lookups at 6 queries and fails closed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const capProvider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("ag-cap"),
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-09-13T00:00:00.000Z",
+        models: Array.from({ length: 10 }, (_, index) => ({
+          slug: `cap-filler-${index}`,
+          name: `Cap Filler ${index}`,
+          isCustom: false,
+          capabilities: null,
+        })),
+        slashCommands: [],
+        skills: [],
+      };
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, [capProvider]);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const searchQueries = yield* Ref.make<ReadonlyArray<string>>([]);
+      const targetModel = "p1-p2-p3-p4-p5-p6-p7-high";
+      const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+        Effect.gen(function* () {
+          if (input.search !== undefined) {
+            yield* Ref.update(searchQueries, (seen) => [...seen, input.search!]);
+          }
+          const result = yield* next();
+          if (input.search === undefined) {
+            return result;
+          }
+          return {
+            ...result,
+            providers: result.providers.map((provider) =>
+              provider.providerInstanceId === capProvider.instanceId
+                ? {
+                    ...provider,
+                    models:
+                      input.search === targetModel ? [{ id: targetModel, label: targetModel }] : [],
+                    omittedModels: input.search === targetModel ? 0 : 2,
+                  }
+                : provider,
+            ),
+          };
+        }),
+      );
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "prefix-cap-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-deep-family",
+              effect: "deny",
+              reason: "Blocked deep family.",
+              modelPatterns: ["p1"],
+            },
+          ],
+        },
+      });
+      const denied = yield* a.call("delegate_task", {
+        task: "Should stop prefix queries at cap and fail closed.",
+        mode: "async",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: capProvider.instanceId,
+          model: targetModel,
+        },
+      });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("capability_denied");
+      expect(JSON.stringify(denied.content)).toContain("deny-deep-family");
+      expect(JSON.stringify(denied.content)).toContain("query cap");
+      const seenSearches = yield* Ref.get(searchQueries);
+      expect(seenSearches).toEqual([
+        "p1-p2-p3-p4-p5-p6-p7-high",
+        "p1-p2-p3-p4-p5-p6-p7",
+        "p1-p2-p3-p4-p5-p6",
+        "p1-p2-p3-p4-p5",
+        "p1-p2-p3-p4",
+        "p1-p2-p3",
+        "p1-p2",
+      ]);
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a target model is hidden by destination preferences",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hiddenTargetProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-hidden-target"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "hidden-canonical",
+              name: "Hidden Canonical",
+              aliases: ["hidden-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [hiddenTargetProvider], {
+          providerModelPreferences: {
+            [hiddenTargetProvider.instanceId]: {
+              hiddenModels: ["hidden-canonical"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "hidden-target-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-hidden-alias",
+                effect: "deny",
+                reason: "Blocked hidden alias.",
+                modelPatterns: ["hidden-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed when target model is hidden on destination.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: hiddenTargetProvider.instanceId,
+            model: "hidden-canonical",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-hidden-alias");
+        expect(JSON.stringify(denied.content)).toContain("filtered");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed on a hidden Antigravity base family without blocking unrelated hyphenated models",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const antigravityHiddenFamilyProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-hidden-family"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family",
+              name: "Shorter Visible Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-v2",
+              name: "Longer Hidden Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-v2-high",
+              name: "Longer Variant High",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "allowed-model",
+              name: "Allowed Hyphenated Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [antigravityHiddenFamilyProvider], {
+          providerModelPreferences: {
+            [antigravityHiddenFamilyProvider.instanceId]: {
+              hiddenModels: ["family-v2"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "hidden-family-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-family-v2",
+                effect: "deny",
+                reason: "Blocked hidden base family.",
+                modelPatterns: ["family-v2"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed when Antigravity base family is hidden.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityHiddenFamilyProvider.instanceId,
+            model: "family-v2-high",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-family-v2");
+        expect(JSON.stringify(denied.content)).toContain("filtered");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        const allowed = yield* a.call("delegate_task", {
+          task: "Should succeed for unrelated hyphenated visible model.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityHiddenFamilyProvider.instanceId,
+            model: "allowed-model",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation emits a single stale warning for incomplete identity under an expired warn_only policy",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const expiresAt = "1969-12-31T00:00:00.000Z";
+        const logs: Array<unknown> = [];
+        const logger = Logger.make(({ message }) => {
+          logs.push(message);
+        });
+        const staleProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-stale-incomplete"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "hidden-target",
+              name: "Hidden Target",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [staleProvider], {
+          providerModelPreferences: {
+            [staleProvider.instanceId]: {
+              hiddenModels: ["hidden-target"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "stale-remote-pol",
+            version: "2",
+            expiresAt,
+            onExpired: "warn_only",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked under stale warn_only policy.",
+                modelPatterns: ["blocked-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a
+          .call("delegate_task", {
+            task: "Should emit one stale warning and fail closed.",
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: staleProvider.instanceId,
+              model: "hidden-target",
+            },
+          })
+          .pipe(Effect.provide(Logger.layer([logger])));
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-blocked-alias");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+        const staleLogs = logs.filter(
+          (entry) => Array.isArray(entry) && entry[0] === "orchestration-prelaunch-policy.stale",
+        );
+        expect(staleLogs).toHaveLength(1);
+        expect((staleLogs[0] as ReadonlyArray<unknown>)[1]).toEqual({
+          policyId: "stale-remote-pol",
+          policyVersion: "2",
+          expiresAt,
+          surface: "remote_delegation",
+          providerInstanceId: staleProvider.instanceId,
+          model: "hidden-target",
+          projectId: ProjectId.make("project:laptop"),
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a visible alias shadows a hidden canonical model",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const shadowedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-alias-shadowed"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              aliases: ["shared-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "shared-name",
+              name: "Blocked Canonical",
+              aliases: ["blocked-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [shadowedProvider], {
+          providerModelPreferences: {
+            [shadowedProvider.instanceId]: {
+              hiddenModels: ["shared-name"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "alias-shadow-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked canonical alias.",
+                modelPatterns: ["blocked-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed when a visible alias shadows a hidden canonical model.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: shadowedProvider.instanceId,
+            model: "shared-name",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-blocked-alias");
+        expect(JSON.stringify(denied.content)).toContain("filtered");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation allows a visible alias when only an unrelated substring model is hidden",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const unrelatedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-alias-unrelated-hidden"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              aliases: ["shared-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "shared-name-unrelated",
+              name: "Unrelated Hidden Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [unrelatedProvider], {
+          providerModelPreferences: {
+            [unrelatedProvider.instanceId]: {
+              hiddenModels: ["shared-name-unrelated"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "alias-unrelated-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked canonical alias.",
+                modelPatterns: ["blocked-alias"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Should succeed when only an unrelated substring model is hidden.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: unrelatedProvider.instanceId,
+            model: "shared-name",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation allows an Antigravity model when only a substring-overlapping model is hidden",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const prefixOverlapProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-prefix-overlap"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "allowed-model",
+              name: "Allowed Model",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "allowed-secret-legacy",
+              name: "Allowed Secret Legacy",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [prefixOverlapProvider], {
+          providerModelPreferences: {
+            [prefixOverlapProvider.instanceId]: {
+              hiddenModels: ["allowed-secret-legacy"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "prefix-overlap-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-model",
+                effect: "deny",
+                reason: "Blocked model.",
+                modelPatterns: ["blocked-model"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Should succeed when only a substring-overlapping Antigravity model is hidden.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: prefixOverlapProvider.instanceId,
+            model: "allowed-model",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed on older peers omitting model-identity metadata only for model-pattern rules",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const legacyPeerProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("legacy-peer-seat"),
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "canonical-visible",
+              name: "Canonical Visible",
+              aliases: ["legacy-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const stripIdentityMetadata = (
+          capabilities: OrchestratorMcpCapabilitiesResult,
+        ): OrchestratorMcpCapabilitiesResult => ({
+          ...capabilities,
+          providers: capabilities.providers.map((provider) => {
+            const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+            return {
+              ...rest,
+              models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+            };
+          }),
+        });
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [legacyPeerProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (_input, next) =>
+          next().pipe(Effect.map(stripIdentityMetadata)),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // 1. Model-pattern rule fails closed when older peer omits catalogFiltered and aliases.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "older-peer-model-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-legacy-alias",
+                effect: "deny",
+                reason: "Legacy alias blocked.",
+                modelPatterns: ["legacy-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed without model-identity metadata.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: legacyPeerProvider.instanceId,
+            model: "canonical-visible",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 2. Role-only rule with zero modelPatterns still succeeds against the older peer.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "older-peer-role-only-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "allow-implementation-only",
+                effect: "allow_only",
+                reason: "Implementation role permitted.",
+                providerInstanceIds: [legacyPeerProvider.instanceId],
+                roles: ["implementation"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "May proceed when policy has no modelPatterns.",
+          role: "implementation",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: legacyPeerProvider.instanceId,
+            model: "canonical-visible",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a mixed-version rolling-upgrade search omits catalogFiltered",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rollingProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("rolling-search-seat"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            ...Array.from({ length: 9 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "truncatedcanonical",
+              name: "Truncated Canonical",
+              aliases: ["rolling-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [rollingProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let sawInitial = false;
+        let sawSearch = false;
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              if (input.search === undefined) {
+                sawInitial = true;
+                const entry = capabilities.providers.find(
+                  (provider) => provider.providerInstanceId === rollingProvider.instanceId,
+                );
+                expect(entry?.catalogFiltered).toBe(false);
+                expect(entry?.omittedModels ?? 0).toBeGreaterThan(0);
+                return capabilities;
+              }
+              sawSearch = true;
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) => {
+                  const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+                  return {
+                    ...rest,
+                    models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+                  };
+                }),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "rolling-search-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-rolling-alias",
+                effect: "deny",
+                reason: "Rolling alias blocked.",
+                modelPatterns: ["rolling-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed when follow-up search omits catalogFiltered.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: rollingProvider.instanceId,
+            model: "truncatedcanonical",
+          },
+        });
+        expect(sawInitial).toBe(true);
+        expect(sawSearch).toBe(true);
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when an Antigravity prefix search matches the slug but omits catalogFiltered",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rollingPrefixProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("rolling-prefix-seat"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-v2-high",
+              name: "Family V2 High",
+              isCustom: false,
+              capabilities: null,
+            },
+            ...Array.from({ length: 9 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "family-v2",
+              name: "Family V2",
+              aliases: ["family-v2-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [rollingPrefixProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const searchQueries: Array<string> = [];
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              if (input.search === undefined) {
+                const entry = capabilities.providers.find(
+                  (provider) => provider.providerInstanceId === rollingPrefixProvider.instanceId,
+                );
+                expect(entry?.catalogFiltered).toBe(false);
+                expect(entry?.omittedModels ?? 0).toBeGreaterThan(0);
+                expect(entry?.models.some((model) => model.id === "family-v2-high")).toBe(true);
+                expect(entry?.models.some((model) => model.id === "family-v2")).toBe(false);
+                return capabilities;
+              }
+              searchQueries.push(input.search);
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) => {
+                  const { catalogFiltered: _catalogFiltered, ...rest } = provider;
+                  return {
+                    ...rest,
+                    models: provider.models.map(({ aliases: _aliases, ...model }) => model),
+                  };
+                }),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "rolling-prefix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-family-v2-alias",
+                effect: "deny",
+                reason: "Rolling prefix alias blocked.",
+                modelPatterns: ["family-v2-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed when prefix search omits catalogFiltered.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: rollingPrefixProvider.instanceId,
+            model: "family-v2-high",
+          },
+        });
+        expect(searchQueries).toEqual(["family-v2"]);
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation does not use a colliding local provider driver when remote capabilities omit the instance",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const collidingInstanceId = ProviderInstanceId.make("shared-custom-seat");
+        const localCollidingProvider: ServerProvider = {
+          instanceId: collidingInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "local-codex-model",
+              name: "Local Codex Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, []);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, undefined, [
+          localCollidingProvider,
+        ]);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-colliding-seat-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-antigravity-driver",
+                effect: "deny",
+                reason: "Antigravity driver is blocked.",
+                drivers: [ProviderDriverKind.make("antigravity")],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed without using local codex collision.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: collidingInstanceId,
+            model: "remote-model",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-antigravity-driver");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation enforces custom reasoning option descriptors and fails closed when option role metadata is missing",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-custom-opt-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-model",
+              name: "Base Model",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "low", label: "Low" },
+                      { id: "high", label: "High" },
+                    ],
+                  },
+                  {
+                    id: "style_preset",
+                    label: "Style",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let stripOptionRoles = false;
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (_input, next) =>
+          next().pipe(
+            Effect.map((capabilities) =>
+              stripOptionRoles
+                ? {
+                    ...capabilities,
+                    providers: capabilities.providers.map((provider) => ({
+                      ...provider,
+                      models: provider.models.map((model) => ({
+                        ...model,
+                        ...(model.options === undefined
+                          ? {}
+                          : {
+                              options: model.options.map(({ role: _role, ...option }) => option),
+                            }),
+                      })),
+                    })),
+                  }
+                : capabilities,
+            ),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // 1. Custom reasoning option role enforces suffixed deny patterns on the source host.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-custom-reasoning-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        const deniedByReasoningRole = yield* a.call("delegate_task", {
+          task: "Must be blocked via custom reasoning option role.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(deniedByReasoningRole.isError).toBe(true);
+        expect(JSON.stringify(deniedByReasoningRole.content)).toContain("deny-high-suffix");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 2. Known non-reasoning option (role: "none") is not falsely blocked.
+        const allowedNonReasoning = yield* a.call("delegate_task", {
+          task: "Known non-reasoning option should pass.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "style_preset", value: "high" }],
+          },
+        });
+        expect(allowedNonReasoning.isError).toBe(false);
+
+        // 3. Missing option role metadata fails closed when a modelPatterns rule applies.
+        stripOptionRoles = true;
+        yield* Ref.set(thread.launched, null);
+        const deniedMissingRole = yield* a.call("delegate_task", {
+          task: "Missing option role must fail closed under modelPatterns.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(deniedMissingRole.isError).toBe(true);
+        expect(JSON.stringify(deniedMissingRole.content)).toContain("capability_denied");
+        expect(JSON.stringify(deniedMissingRole.content)).toContain("reasoning-option metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 4. Missing option role metadata does not block when no modelPatterns rule applies.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-custom-reasoning-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [],
+          },
+        });
+        const allowedWithoutModelRules = yield* a.call("delegate_task", {
+          task: "Allowed without applicable modelPatterns rules.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(allowedWithoutModelRules.isError).toBe(false);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when initial catalog and search report conflicting option roles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-role-conflict-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-family",
+              name: "Base Family",
+              aliases: ["base-alias"],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let initialRole: "none" | "reasoning" = "none";
+        let searchRole: "none" | "reasoning" = "reasoning";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const role = isSearch ? searchRole : initialRole;
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models: provider.models.map((model) => ({
+                          ...model,
+                          options: [
+                            {
+                              id: "depth_mode",
+                              values: ["high"],
+                              role,
+                            },
+                          ],
+                        })),
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-role-conflict-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+
+        // Initial reports "none", search reports "reasoning" -> must fail closed.
+        const conflictNoneThenReasoning = yield* a.call("delegate_task", {
+          task: "Must fail closed on none-vs-reasoning conflict.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-alias",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(conflictNoneThenReasoning.isError).toBe(true);
+        expect(JSON.stringify(conflictNoneThenReasoning.content)).toContain("capability_denied");
+        expect(JSON.stringify(conflictNoneThenReasoning.content)).toContain(
+          "conflicting role metadata",
+        );
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Vice versa: initial reports "reasoning", search reports "none" -> must fail closed.
+        initialRole = "reasoning";
+        searchRole = "none";
+        const conflictReasoningThenNone = yield* a.call("delegate_task", {
+          task: "Must fail closed on reasoning-vs-none conflict.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-alias",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(conflictReasoningThenNone.isError).toBe(true);
+        expect(JSON.stringify(conflictReasoningThenNone.content)).toContain("capability_denied");
+        expect(JSON.stringify(conflictReasoningThenNone.content)).toContain(
+          "conflicting role metadata",
+        );
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation falls back to base family option descriptors for legacy antigravity variants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-legacy-variant-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-base",
+              name: "Family Base",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "low", label: "Low" },
+                      { id: "high", label: "High" },
+                    ],
+                  },
+                  {
+                    id: "style_preset",
+                    label: "Style",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+            {
+              slug: "family-base-legacy",
+              name: "Family Base Legacy",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-legacy-variant-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+
+        // (a) Non-reasoning option role resolved from base family allows legacy variant.
+        const allowedNonReasoning = yield* a.call("delegate_task", {
+          task: "Allowed legacy variant with non-reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "style_preset", value: "high" }],
+          },
+        });
+        expect(allowedNonReasoning.isError).toBe(false);
+
+        // (a) Reasoning option with non-denied value resolved from base family allows legacy variant.
+        const allowedLowReasoning = yield* a.call("delegate_task", {
+          task: "Allowed legacy variant with low reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(allowedLowReasoning.isError).toBe(false);
+
+        // (b) Deny rule matching synthesized -<suffix> alias denies legacy variant using base family descriptor.
+        yield* Ref.set(thread.launched, null);
+        const deniedHighReasoning = yield* a.call("delegate_task", {
+          task: "Denied legacy variant with high reasoning option from base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-base-legacy",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(deniedHighReasoning.isError).toBe(true);
+        expect(JSON.stringify(deniedHighReasoning.content)).toContain("deny-high-suffix");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation merges case-equivalent model entries with conflicting option roles regardless of order",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-case-order-conflict-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "Model-X",
+              name: "Model X Primary",
+              aliases: ["model-x-alias"],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let entryOrder: "ab" | "ba" = "ab";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const entryA = {
+                id: "Model-X",
+                label: "Label Alpha",
+                aliases: ["model-x-alias"],
+                options: [{ id: "depth_mode", values: ["high"], role: "reasoning" as const }],
+              };
+              const entryB = {
+                id: "model-x",
+                label: "Label Beta",
+                aliases: ["model-x-alias"],
+                options: [{ id: "depth_mode", values: ["high"], role: "none" as const }],
+              };
+              const models =
+                entryOrder === "ab"
+                  ? isSearch
+                    ? [entryB]
+                    : [entryA]
+                  : isSearch
+                    ? [entryA]
+                    : [entryB];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-case-order-conflict-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          const result = yield* a.call("delegate_task", {
+            task: `Must fail closed in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "model-x-alias",
+              options: [{ id: "depth_mode", value: "high" }],
+            },
+          });
+          expect(result.isError).toBe(true);
+          expect(JSON.stringify(result.content)).toContain("capability_denied");
+          expect(JSON.stringify(result.content)).toContain("conflicting role metadata");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation checks full derived multi-part suffix for legacy antigravity variants and their aliases",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-multipart-suffix-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-a",
+              name: "Family A",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "high", label: "High" },
+                      { id: "very-high", label: "Very High" },
+                    ],
+                  },
+                ],
+              },
+            },
+            {
+              slug: "family-a-very-high",
+              name: "Family A Very High",
+              aliases: ["family-a-max-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let conflictedValue: "very-high" | "high" = "very-high";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const baseModelEntry = {
+                id: "family-a",
+                label: "Family A",
+                options: [
+                  {
+                    id: "depth_mode",
+                    values: [conflictedValue],
+                    role: isSearch ? ("reasoning" as const) : ("none" as const),
+                  },
+                ],
+              };
+              const variantModelEntry = {
+                id: "family-a-very-high",
+                label: "Family A Very High",
+                aliases: ["family-a-max-alias"],
+              };
+              const models =
+                isSearch && input.search === "family-a"
+                  ? [baseModelEntry]
+                  : [baseModelEntry, variantModelEntry];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-multipart-suffix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-unrelated",
+                effect: "deny",
+                reason: "Unrelated model is blocked.",
+                modelPatterns: ["unrelated-model"],
+              },
+            ],
+          },
+        });
+        for (const requestedModel of ["family-a-very-high", "family-a-max-alias"]) {
+          const denied = yield* a.call("delegate_task", {
+            task: `Must fail closed on multi-part suffix conflict for ${requestedModel}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: requestedModel,
+            },
+          });
+          expect(denied.isError).toBe(true);
+          expect(JSON.stringify(denied.content)).toContain("capability_denied");
+          expect(JSON.stringify(denied.content)).toContain("conflicting role metadata");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+        conflictedValue = "high";
+        const allowedPartialMismatch = yield* a.call("delegate_task", {
+          task: "Conflict on partial suffix high must not block family-a-very-high.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-a-max-alias",
+          },
+        });
+        expect(allowedPartialMismatch.isError).toBe(false);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation stops prefix lookup once the canonical legacy antigravity base family is confirmed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-prefix-stop-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-a",
+              name: "Family A",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-a-very-high",
+              name: "Family A Very High",
+              aliases: ["family-a-max-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const searches: Array<string> = [];
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const search =
+                typeof input.search === "string" && input.search.length > 0
+                  ? input.search
+                  : undefined;
+              if (search !== undefined) {
+                searches.push(search);
+              }
+              const variantEntry = {
+                id: "family-a-very-high",
+                label: "Family A Very High",
+                aliases: ["family-a-max-alias"],
+              };
+              const baseEntry = {
+                id: "family-a",
+                label: "Family A",
+              };
+              const isAliasPrefix = search === "family-a-max";
+              const models =
+                search === "family-a"
+                  ? [baseEntry]
+                  : search === "family-a-very"
+                    ? []
+                    : [variantEntry];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: search === undefined ? 1 : 0,
+                        catalogFiltered: isAliasPrefix,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-prefix-stop-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-unrelated",
+                effect: "deny",
+                reason: "Unrelated model is blocked.",
+                modelPatterns: ["unrelated-model"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Stop prefix search once canonical legacy base family-a is confirmed.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-a-max-alias",
+          },
+        });
+        expect(allowed.isError).toBe(false);
+        expect(searches).toContain("family-a-very");
+        expect(searches).toContain("family-a");
+        expect(searches).not.toContain("family-a-max");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation preserves merged display labels as policy candidates without hijacking advertised aliases in either catalog order",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-label-order-parity-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "Model-X",
+              name: "Shared Label",
+              aliases: ["x-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "model-y",
+              name: "Model Y",
+              aliases: ["Shared Label"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let entryOrder: "ab" | "ba" = "ab";
+        let splitSearch = false;
+        let searchCalls = 0;
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              if (isSearch) {
+                searchCalls += 1;
+              }
+              const entryA = {
+                id: "Model-X",
+                label: "Shared Label",
+                aliases: ["x-alias"],
+              };
+              const entryB = {
+                id: "model-x",
+                label: "Alt Label",
+              };
+              const modelY = {
+                id: "model-y",
+                label: "Model Y",
+                aliases: ["Shared Label"],
+              };
+              const models = splitSearch
+                ? entryOrder === "ab"
+                  ? isSearch
+                    ? [entryB, modelY]
+                    : [entryA, modelY]
+                  : isSearch
+                    ? [entryA, modelY]
+                    : [entryB, modelY]
+                : entryOrder === "ab"
+                  ? [entryA, entryB, modelY]
+                  : [entryB, entryA, modelY];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: splitSearch && !isSearch ? 1 : 0,
+                        catalogFiltered: false,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const setDenyPattern = (ruleId: string, pattern: string) =>
+          a.settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "remote-label-order-parity-pol",
+              version: "1",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: ruleId,
+                  effect: "deny",
+                  reason: `Blocked by ${pattern}.`,
+                  modelPatterns: [pattern],
+                },
+              ],
+            },
+          });
+
+        splitSearch = false;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const sharedDenied = yield* a.call("delegate_task", {
+            task: `Shared Label must resolve to model-y in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Shared Label",
+            },
+          });
+          expect(sharedDenied.isError).toBe(true);
+          expect(JSON.stringify(sharedDenied.content)).toContain("deny-model-y");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+
+          for (const requestedX of ["model-x", "Model-X"]) {
+            for (const labelPattern of ["Alt Label", "Shared Label"]) {
+              yield* setDenyPattern("deny-label", labelPattern);
+              const xDenied = yield* a.call("delegate_task", {
+                task: `${requestedX} must match ${labelPattern} in order ${order}.`,
+                mode: "async",
+                target: {
+                  environmentId: box.environmentId,
+                  providerInstanceId: remoteSeatId,
+                  model: requestedX,
+                },
+              });
+              expect(xDenied.isError).toBe(true);
+              expect(JSON.stringify(xDenied.content)).toContain("deny-label");
+              expect(yield* Ref.get(thread.launched)).toBeNull();
+            }
+          }
+        }
+
+        splitSearch = true;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          const searchOnlyLabel = order === "ab" ? "Alt Label" : "Shared Label";
+          searchCalls = 0;
+          yield* setDenyPattern("deny-search-label", searchOnlyLabel);
+          const searchLabelDenied = yield* a.call("delegate_task", {
+            task: `Search-only secondary label ${searchOnlyLabel} must deny x-alias in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "x-alias",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(searchLabelDenied.isError).toBe(true);
+          expect(JSON.stringify(searchLabelDenied.content)).toContain("deny-search-label");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+
+          searchCalls = 0;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const sharedSearchDenied = yield* a.call("delegate_task", {
+            task: `Shared Label must stay on model-y during split search in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Shared Label",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(sharedSearchDenied.isError).toBe(true);
+          expect(JSON.stringify(sharedSearchDenied.content)).toContain("deny-model-y");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+
+        splitSearch = false;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const xAllowed = yield* a.call("delegate_task", {
+            task: `Model-X must remain allowed when only model-y is denied in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Model-X",
+            },
+          });
+          expect(xAllowed.isError, JSON.stringify(xAllowed.content)).toBe(false);
+        }
+
+        splitSearch = true;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          searchCalls = 0;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const xAliasAllowed = yield* a.call("delegate_task", {
+            task: `x-alias must remain allowed during split search when only model-y is denied in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "x-alias",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(xAliasAllowed.isError, JSON.stringify(xAliasAllowed.content)).toBe(false);
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

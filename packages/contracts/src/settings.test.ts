@@ -17,6 +17,9 @@ import {
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
+  OrchestrationPrelaunchPolicy,
+  OrchestrationPrelaunchPolicyRule,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -28,6 +31,9 @@ import {
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
+const decodePrelaunchPolicy = Schema.decodeSync(OrchestrationPrelaunchPolicy);
+const decodePrelaunchRule = Schema.decodeSync(OrchestrationPrelaunchPolicyRule);
+const decodeUnknownPrelaunchRule = Schema.decodeUnknownSync(OrchestrationPrelaunchPolicyRule);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
@@ -553,5 +559,72 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("orchestration prelaunch policy", () => {
+  it("defaults disabled with fail-closed expiration and rejects vacuous global-halt rules", () => {
+    expect(DEFAULT_SERVER_SETTINGS.orchestrationPrelaunchPolicy).toEqual({
+      enabled: false,
+      onExpired: "fail_closed",
+      rules: [],
+    });
+    expect(decodePrelaunchPolicy({})).toEqual({
+      enabled: false,
+      onExpired: "fail_closed",
+      rules: [],
+    });
+    expect(() =>
+      decodeUnknownPrelaunchRule({
+        id: "vacuous-deny",
+        effect: "deny",
+        reason: "Missing scope",
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeUnknownPrelaunchRule({
+        id: "vacuous-deny-empty",
+        effect: "deny",
+        reason: "Empty arrays",
+        modelPatterns: [],
+        projectIds: [],
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeUnknownPrelaunchRule({
+        id: "allow-only-no-target",
+        effect: "allow_only",
+        reason: "Missing target",
+        projectIds: [ProjectId.make("project-1")],
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeUnknownPrelaunchRule({
+        id: "allow-only-no-allowlist",
+        effect: "allow_only",
+        reason: "Missing allowlist",
+        providerInstanceIds: [ProviderInstanceId.make("seat-1")],
+      }),
+    ).toThrow();
+    const valid = decodePrelaunchRule({
+      id: "scoped-allow",
+      effect: "allow_only",
+      reason: "Scoped seat",
+      providerInstanceIds: [ProviderInstanceId.make("seat-1")],
+      projectIds: [ProjectId.make("project-1")],
+    });
+    expect(valid.id).toBe("scoped-allow");
+  });
+
+  it("requires both access:write and providers:manage for policy patches", () => {
+    expect(
+      requiredScopesForServerSettingsPatch({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          onExpired: "fail_closed",
+          rules: [],
+        },
+      }),
+    ).toEqual(["providers:manage", "access:write"]);
   });
 });

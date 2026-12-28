@@ -407,6 +407,8 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    // Replace whole so removed rules and cleared optional fields do not survive deepMerge.
+    orchestrationPrelaunchPolicy: orchestrationPrelaunchPolicyPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -540,6 +542,9 @@ export function applyServerSettingsPatch(
       : { backgroundActivity: currentBackgroundActivity }),
     ...(backgroundActivity === undefined && backgroundActivityPatch !== undefined
       ? { backgroundActivity: backgroundActivityPatch }
+      : {}),
+    ...(orchestrationPrelaunchPolicyPatch !== undefined
+      ? { orchestrationPrelaunchPolicy: orchestrationPrelaunchPolicyPatch }
       : {}),
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }

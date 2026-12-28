@@ -7,6 +7,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
@@ -22,6 +23,14 @@ import {
 } from "../../threadAccess.ts";
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+} from "../../OrchestrationPrelaunchPolicy.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
@@ -241,6 +250,41 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           projection: { thread },
         } = yield* readThread(input.threadId);
         const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        const settings = yield* ServerSettings.ServerSettingsService.pipe(
+          Effect.flatMap((service) => service.getSettings),
+          Effect.mapError(unavailable),
+        );
+        const matchingProvider = providers.find(
+          (provider) => provider.instanceId === modelSelection.instanceId,
+        );
+        const decision = evaluatePrelaunchPolicy({
+          policy: settings.orchestrationPrelaunchPolicy,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          target: {
+            driverKind: resolveProviderDriverKind(
+              matchingProvider,
+              settings,
+              modelSelection.instanceId,
+            ),
+            providerInstanceId: modelSelection.instanceId,
+            model: modelSelection.model,
+            modelAliases: collectProviderModelAliases({
+              provider: matchingProvider,
+              model: modelSelection.model,
+              options: modelSelection.options,
+            }),
+            projectId: thread.projectId,
+          },
+        });
+        yield* logPrelaunchPolicyWarningIfStale(decision, {
+          surface: "t3_thread_configure",
+          providerInstanceId: modelSelection.instanceId,
+          model: modelSelection.model,
+          projectId: thread.projectId,
+        });
+        if (!decision.allowed) {
+          return yield* prelaunchPolicyFailure(decision);
+        }
         yield* refuseAgentModePick({
           callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
           picked: modelSelection.options,

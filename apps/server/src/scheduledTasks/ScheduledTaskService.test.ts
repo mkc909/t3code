@@ -31,12 +31,17 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorDispatchError,
+  OrchestratorProjectionError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
@@ -203,6 +208,8 @@ it.effect(
               ScheduledTaskService.layer,
               Layer.mergeAll(
                 ManagedPolicy.layerTest(),
+                ServerSettings.layerTest(),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                   launch: () =>
                     Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
@@ -297,6 +304,8 @@ it.effect(
               ScheduledTaskService.layer,
               Layer.mergeAll(
                 ManagedPolicy.layerTest(),
+                ServerSettings.layerTest(),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                   launch: () =>
                     Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
@@ -362,6 +371,8 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: () =>
@@ -437,6 +448,8 @@ it.effect.each([
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -528,6 +541,8 @@ it.effect("a one-time task is removed once its turn completes", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -600,6 +615,8 @@ it.effect("a paused one-time task run by hand before its time is kept", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
@@ -666,6 +683,8 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) =>
@@ -736,6 +755,8 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Ref.update(launches, (n) => n + 1).pipe(
@@ -835,6 +856,8 @@ it.effect("an unbound task's launch carries its name as a chosen title", () =>
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: (input) =>
               Ref.update(launchInputs, (all) => [
@@ -898,6 +921,8 @@ it.effect("a refused dispatch records its refusal, and opaque causes stay generi
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
@@ -945,6 +970,8 @@ it.effect("a first run whose thread was deleted before it bound removes the task
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Effect.succeed({
@@ -998,6 +1025,8 @@ it.effect.each(["recreated under the same id", "moved to another project"] as co
         Layer.provide(
           Layer.mergeAll(
             ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               launch: () =>
                 Deferred.succeed(launching, undefined).pipe(
@@ -1058,6 +1087,8 @@ it.effect("refuses saving an enabled task above the policy ceiling", () =>
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           ManagedPolicy.layerTest({
             schemaVersion: 1,
             organization: "Example Corp",
@@ -1142,6 +1173,8 @@ it.effect("checks a task's destination thread only when the destination changes"
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadShell: (threadId) =>
@@ -1220,6 +1253,8 @@ it.effect("a run interrupted right after it reserves the task does not block the
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               Ref.update(launches, (n) => n + 1).pipe(
@@ -1291,6 +1326,8 @@ const makeSkipReceiptTestLayer = (input: {
       Layer.provide(
         Layer.mergeAll(
           ManagedPolicy.layerTest(),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: () =>
               input.onLaunch().pipe(
@@ -1739,4 +1776,330 @@ it.effect("evicts scheduler skip-log dedupe keys in strict arrival order on equa
       );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "refuses unbound and bound scheduled task runs with [owner-policy] when policy denies execution",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:policy-scheduler");
+      const seatId = ProviderInstanceId.make("seat-alpha");
+      const threadId = ThreadId.make("thread:bound-policy");
+      let launches = 0;
+      let dispatches = 0;
+      const settingsLayer = ServerSettings.layerTest({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "sched-exec-pol",
+          version: "1",
+          approvalRef: "APR-SCHED",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-blocked-model",
+              effect: "deny",
+              reason: "Denied by fixture policy.",
+              modelPatterns: ["blocked-*"],
+            },
+          ],
+        },
+      });
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: () =>
+                Effect.sync(() => {
+                  launches += 1;
+                  return { threadId: ThreadId.make("thread:unexpected"), resumed: false } as never;
+                }),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed(
+                  threadShell(projectId, {
+                    modelSelection: { instanceId: seatId, model: "blocked-switched" },
+                  } as never),
+                ),
+              sendToThread: () =>
+                Effect.sync(() => {
+                  dispatches += 1;
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const createdUnbound = yield* service.upsert({
+          title: "Unbound policy task",
+          prompt: "Run unbound check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId,
+          threadId: null,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "blocked-initial" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const unboundRun = yield* service.runNow({ id: createdUnbound.task.id });
+        assert.equal(unboundRun.threadId, null);
+        assert.equal(unboundRun.task.lastRunStatus, "failed");
+        assert.include(unboundRun.task.lastRunError ?? "", "[owner-policy]");
+        assert.equal(launches, 0);
+
+        // Expired fail_closed policy also blocks an otherwise allowed model.
+        const createdExpired = yield* service.upsert({
+          title: "Expired policy task",
+          prompt: "Run expired check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId,
+          threadId: null,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "sched-exec-pol",
+            version: "2",
+            expiresAt: "1969-12-31T00:00:00.000Z",
+            onExpired: "fail_closed",
+            rules: [],
+          },
+        });
+        const expiredRun = yield* service.runNow({ id: createdExpired.task.id });
+        assert.equal(expiredRun.threadId, null);
+        assert.equal(expiredRun.task.lastRunStatus, "failed");
+        assert.include(expiredRun.task.lastRunError ?? "", "[owner-policy]");
+        assert.equal(launches, 0);
+
+        // Bound task whose live thread switched to a denied model fails closed before dispatch.
+        yield* settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "sched-exec-pol",
+            version: "3",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-model",
+                effect: "deny",
+                reason: "Denied after switch.",
+                modelPatterns: ["blocked-*"],
+              },
+            ],
+          },
+        });
+        const createdBound = yield* service.upsert({
+          title: "Bound policy task",
+          prompt: "Run bound check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId,
+          threadId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const boundRun = yield* service.runNow({ id: createdBound.task.id });
+        assert.equal(boundRun.threadId, null);
+        assert.equal(boundRun.task.lastRunStatus, "failed");
+        assert.include(boundRun.task.lastRunError ?? "", "[owner-policy]");
+        assert.equal(dispatches, 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "re-evaluates prelaunch policy on project-move retry and refuses dispatch to a blocked project",
+  () =>
+    Effect.gen(function* () {
+      const allowedProjectId = ProjectId.make("project:sched-move-allowed");
+      const blockedProjectId = ProjectId.make("project:sched-move-blocked");
+      const threadId = ThreadId.make("thread:sched-move-bound");
+      const seatId = ProviderInstanceId.make("seat-alpha");
+      const sentProjects: Array<ProjectId> = [];
+      let shellProjectId = allowedProjectId;
+      const settingsLayer = ServerSettings.layerTest({
+        providerInstances: {
+          [seatId]: { driver: "codex", enabled: true },
+        },
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "sched-move-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-blocked-project",
+              effect: "deny",
+              reason: "Blocked target project.",
+              projectIds: [blockedProjectId],
+            },
+          ],
+        },
+      });
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed(
+                  threadShell(shellProjectId, {
+                    modelSelection: { instanceId: seatId, model: "allowed-model" },
+                  } as never),
+                ),
+              sendToThread: (input) =>
+                Effect.suspend(() => {
+                  sentProjects.push(input.projectId);
+                  shellProjectId = blockedProjectId;
+                  return Effect.fail(
+                    new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                      projectId: input.projectId,
+                      threadId: input.threadId,
+                    }),
+                  );
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const created = yield* service.upsert({
+          title: "Bound move retry task",
+          prompt: "Run bound move check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId: allowedProjectId,
+          threadId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const run = yield* service.runNow({ id: created.task.id });
+        assert.equal(run.threadId, null);
+        assert.equal(run.task.lastRunStatus, "failed");
+        assert.include(run.task.lastRunError ?? "", "[owner-policy]");
+        assert.include(run.task.lastRunError ?? "", "deny-blocked-project");
+        assert.deepEqual(sentProjects, [allowedProjectId]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "fails closed without sending when reading bound thread state errors under prelaunch policy",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:sched-shell-err");
+      const threadId = ThreadId.make("thread:sched-shell-err");
+      const seatId = ProviderInstanceId.make("seat-alpha");
+      let sendCalls = 0;
+      const settingsLayer = ServerSettings.layerTest({
+        providerInstances: {
+          [seatId]: { driver: "codex", enabled: true },
+        },
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "sched-shell-err-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [],
+        },
+      });
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.fail(
+                  new OrchestratorProjectionError({
+                    threadId: id,
+                    cause: new Error("simulated db failure"),
+                  }),
+                ),
+              sendToThread: () =>
+                Effect.sync(() => {
+                  sendCalls += 1;
+                  return {
+                    commandId: CommandId.make("cmd:unreachable"),
+                    run: { id: "run:unreachable", status: "queued" },
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const created = yield* service.upsert({
+          title: "Bound shell error task",
+          prompt: "Run bound shell error check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE scheduled_tasks SET thread_id = ${threadId} WHERE task_id = ${created.task.id}`;
+        const run = yield* service.runNow({ id: created.task.id });
+        assert.equal(run.threadId, null);
+        assert.equal(run.task.lastRunStatus, "failed");
+        assert.include(
+          run.task.lastRunError ?? "",
+          "Could not read bound thread state for scheduled task prelaunch policy.",
+        );
+        assert.equal(sendCalls, 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

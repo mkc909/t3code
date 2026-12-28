@@ -46,6 +46,14 @@ import {
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import {
+  canonicalizeAdvertisedModelSlug,
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+} from "../../OrchestrationPrelaunchPolicy.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -293,6 +301,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const launchedModel =
           launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
         const replaying = launchedModel !== undefined;
+        const hasInitialMessage = Boolean(input.message?.trim()) || attachments.length > 0;
+        const messageCommandId = CommandId.make(`${commandId}:initial-message`);
+        const alreadyHasMessageRun = !replaying
+          ? false
+          : (yield* context.threads.hasAcceptedReceipt(messageCommandId, threadId)) ||
+            (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
+              Effect.map(({ runs }) => runs.some((run) => run.userMessageId === messageId)),
+              Effect.mapError(unavailable),
+            ));
+        const startsNewRun = replaying && hasInitialMessage && !alreadyHasMessageRun;
         if (launched !== null && replaying && launched.projectId !== projectId)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -328,7 +346,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
             : input.workspaceStrategy;
         let validatedModelSelection = input.modelSelection;
-        if (!replaying && input.modelSelection !== undefined) {
+        if ((!replaying || startsNewRun) && input.modelSelection !== undefined) {
           const requestedSelection = input.modelSelection;
           const { instanceId, model } = requestedSelection;
           const registry = yield* ProviderRegistry.ProviderRegistry;
@@ -355,14 +373,21 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             });
             if (provider === undefined) return requestedSelection;
             yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+            const canonicalModel = canonicalizeAdvertisedModelSlug(provider, model);
             const options = yield* OrchestrationMcp.validateModelOptions(
               provider,
-              model,
+              canonicalModel,
               requestedSelection.options,
             );
-            return options === undefined || options === requestedSelection.options
+            const nextOptions = options === undefined ? requestedSelection.options : options;
+            return canonicalModel === requestedSelection.model &&
+              nextOptions === requestedSelection.options
               ? requestedSelection
-              : { ...requestedSelection, options };
+              : {
+                  ...requestedSelection,
+                  model: canonicalModel,
+                  ...(nextOptions === undefined ? {} : { options: nextOptions }),
+                };
           });
           const checked = validateSelection(yield* registry.getProviders);
           validatedModelSelection = yield* cwd === undefined
@@ -381,16 +406,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               );
         }
-        const projectSettings =
-          replaying || project === undefined
+        const fullServerSettings =
+          replaying && !startsNewRun
             ? undefined
             : yield* ServerSettings.ServerSettingsService.pipe(
                 Effect.flatMap((settings) => settings.getSettings),
                 Effect.mapError(unavailable),
-                Effect.map(
-                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
-                ),
               );
+        const projectSettings =
+          fullServerSettings === undefined || project === undefined
+            ? undefined
+            : resolveProjectSettings(fullServerSettings, projectId, project).settings;
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
@@ -432,7 +458,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // within the ceiling it was approved with.
         const projectDefaults = caller === undefined ? projectSettings : undefined;
         const modelSelection =
-          validatedModelSelection ??
+          (replaying && !startsNewRun ? launchedModel : validatedModelSelection) ??
           launchedModel ??
           caller?.modelSelection ??
           (projectDefaults
@@ -460,13 +486,47 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 Effect.orElseSucceed(() => runtimeMode),
               )
             : runtimeMode;
-        if (!replaying) {
+        if (!replaying || startsNewRun) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+          const launchCwd =
+            strategy?.type === "existing_worktree" ? strategy.worktreePath : project?.workspaceRoot;
+          const matchingProvider = OrchestrationMcp.withWorkspaceModels(providers, launchCwd).find(
+            (provider) => provider.instanceId === modelSelection.instanceId,
+          );
+          if (fullServerSettings !== undefined) {
+            const decision = evaluatePrelaunchPolicy({
+              policy: fullServerSettings.orchestrationPrelaunchPolicy,
+              nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+              target: {
+                driverKind: resolveProviderDriverKind(
+                  matchingProvider,
+                  fullServerSettings,
+                  modelSelection.instanceId,
+                ),
+                providerInstanceId: modelSelection.instanceId,
+                model: modelSelection.model,
+                modelAliases: collectProviderModelAliases({
+                  provider: matchingProvider,
+                  model: modelSelection.model,
+                  options: modelSelection.options,
+                }),
+                role: linkOrigin === undefined ? undefined : input.delegatedRole,
+                projectId,
+              },
+            });
+            yield* logPrelaunchPolicyWarningIfStale(decision, {
+              surface: "t3_thread_launch",
+              providerInstanceId: modelSelection.instanceId,
+              model: modelSelection.model,
+              projectId,
+            });
+            if (!decision.allowed) {
+              return yield* prelaunchPolicyFailure(decision);
+            }
+          }
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
-            supportedRuntimeModes: providers.find(
-              (provider) => provider.instanceId === modelSelection.instanceId,
-            )?.supportedRuntimeModes,
+            supportedRuntimeModes: matchingProvider?.supportedRuntimeModes,
           });
         }
         const result = yield* ThreadMessageIntake.launchThread({

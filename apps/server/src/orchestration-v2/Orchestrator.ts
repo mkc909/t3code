@@ -229,6 +229,18 @@ import {
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  extractPrelaunchPolicyDenialMessage,
+  formatPrelaunchPolicyDenial,
+  logPrelaunchPolicyWarningIfStale,
+  messageRequiresPrelaunchPolicy,
+  resolveProviderDriverKind,
+  resolveThreadWorkspaceCwd,
+  withWorkspaceModels,
+} from "../mcp/OrchestrationPrelaunchPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -1708,8 +1720,55 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
+  const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const evaluateRunPrelaunchPolicy = Effect.fn("Orchestrator.evaluateRunPrelaunchPolicy")(
+    function* (input: {
+      readonly settings: Effect.Success<typeof serverSettings.getSettings>;
+      readonly nowMs: number;
+      readonly thread: Pick<
+        OrchestrationV2ThreadProjection["thread"],
+        "projectId" | "worktreePath"
+      >;
+      readonly modelSelection: ModelSelection;
+      readonly surface: string;
+    }) {
+      const providers = Option.isSome(providerRegistryOption)
+        ? yield* providerRegistryOption.value.getProviders
+        : [];
+      const workspaceCwd = yield* resolveThreadWorkspaceCwd(input.thread, projects.get);
+      const provider = withWorkspaceModels(providers, workspaceCwd).find(
+        (candidate) => candidate.instanceId === input.modelSelection.instanceId,
+      );
+      const decision = evaluatePrelaunchPolicy({
+        policy: input.settings.orchestrationPrelaunchPolicy,
+        nowMs: input.nowMs,
+        target: {
+          driverKind: resolveProviderDriverKind(
+            provider,
+            input.settings,
+            input.modelSelection.instanceId,
+          ),
+          providerInstanceId: input.modelSelection.instanceId,
+          model: input.modelSelection.model,
+          modelAliases: collectProviderModelAliases({
+            provider,
+            model: input.modelSelection.model,
+            options: input.modelSelection.options,
+          }),
+          projectId: input.thread.projectId,
+        },
+      });
+      yield* logPrelaunchPolicyWarningIfStale(decision, {
+        surface: input.surface,
+        providerInstanceId: input.modelSelection.instanceId,
+        model: input.modelSelection.model,
+        projectId: input.thread.projectId,
+      });
+      return decision;
+    },
+  );
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -2640,129 +2699,209 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
-      while (
-        storedQueuedRun !== undefined &&
-        isStalePullRequestWatchWake(projection, storedQueuedRun)
-      ) {
-        yield* writeSystemEvents(
-          queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+      let queuedMessage: OrchestrationV2ConversationMessage | undefined;
+      let modelSelection: ModelSelection | undefined;
+      let queuedRun: OrchestrationV2Run | undefined;
+      let settings: Effect.Success<typeof serverSettings.getSettings> | undefined;
+      let endedRunId: RunId | undefined;
+      while (storedQueuedRun !== undefined) {
+        while (
+          storedQueuedRun !== undefined &&
+          isStalePullRequestWatchWake(projection, storedQueuedRun)
+        ) {
+          yield* writeSystemEvents(
+            queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+          );
+          projection = yield* readCommandProjection(threadId);
+          storedQueuedRun = nextQueuedRun(projection);
+        }
+        // A wake that outlived some of its pull requests tells only the current ones.
+        const currentWake =
+          storedQueuedRun === undefined
+            ? undefined
+            : currentPullRequestWatchWake(projection, storedQueuedRun);
+        if (storedQueuedRun !== undefined && currentWake !== undefined) {
+          const now = yield* DateTime.now;
+          yield* writeSystemEvents([
+            {
+              type: "message.updated",
+              threadId,
+              runId: storedQueuedRun.id,
+              ...(storedQueuedRun.rootNodeId === null
+                ? {}
+                : { nodeId: storedQueuedRun.rootNodeId }),
+              providerInstanceId: storedQueuedRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...currentWake, updatedAt: now },
+            },
+          ]);
+          const runId = storedQueuedRun.id;
+          projection = yield* readCommandProjection(threadId);
+          storedQueuedRun = projection.runs.find((run) => run.id === runId);
+        }
+        if (storedQueuedRun === undefined) {
+          return false;
+        }
+        const candidateQueuedRun = storedQueuedRun;
+        queuedMessage = projection.messages.find(
+          (candidate) => candidate.id === candidateQueuedRun.userMessageId,
         );
-        projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = nextQueuedRun(projection);
-      }
-      // A wake that outlived some of its pull requests tells only the current ones.
-      const currentWake =
-        storedQueuedRun === undefined
-          ? undefined
-          : currentPullRequestWatchWake(projection, storedQueuedRun);
-      if (storedQueuedRun !== undefined && currentWake !== undefined) {
-        const now = yield* DateTime.now;
-        yield* writeSystemEvents([
-          {
-            type: "message.updated",
-            threadId,
-            runId: storedQueuedRun.id,
-            ...(storedQueuedRun.rootNodeId === null ? {} : { nodeId: storedQueuedRun.rootNodeId }),
-            providerInstanceId: storedQueuedRun.providerInstanceId,
-            occurredAt: now,
-            payload: { ...currentWake, updatedAt: now },
-          },
-        ]);
-        const runId = storedQueuedRun.id;
-        projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = projection.runs.find((run) => run.id === runId);
-      }
-      if (storedQueuedRun === undefined) {
-        return;
-      }
-      const queuedMessage = projection.messages.find(
-        (candidate) => candidate.id === storedQueuedRun.userMessageId,
-      );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
-      const queuedRun = {
-        ...storedQueuedRun,
-        modelSelection,
-        providerInstanceId: modelSelection.instanceId,
-      };
-      // A limited provider would fail and consume every waiting message.
-      if (
-        usageLimitHoldsQueue(
-          projection,
+        modelSelection = queuedRunModelSelection(projection, candidateQueuedRun);
+        queuedRun = {
+          ...candidateQueuedRun,
+          modelSelection,
+          providerInstanceId: modelSelection.instanceId,
+        };
+        // A limited provider would fail and consume every waiting message.
+        if (
+          usageLimitHoldsQueue(
+            projection,
+            queuedRun.providerInstanceId,
+            options?.userStarted === true ? undefined : yield* DateTime.now,
+          )
+        ) {
+          return false;
+        }
+        // Waits without a hold: lowering the thread's mode starts the queue again.
+        if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
+          return false;
+        }
+        // Failed worktree creation would run queued work in the project checkout; wait for the user.
+        const failedRun = latestExecutedRun(projection.runs);
+        endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
+        const failedRunId =
+          options?.latestRunEnded === true && failedRun?.status === "failed"
+            ? failedRun.id
+            : options?.failedRunId;
+        const failureClass =
+          failedRun && failedRunId !== undefined && failedRun.id === failedRunId
+            ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
+            : undefined;
+        const worktreeMissing =
+          endedRunId !== undefined &&
+          failedRun?.id === endedRunId &&
+          failedRun.startedAt === null &&
+          failedRun.workspacePreparation?.type === "worktree" &&
+          projection.thread.worktreePath === null;
+        settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const projectOverride =
+          settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
+            queuedRun.providerInstanceId
+          ]?.enabled;
+        const machineInstance = Object.hasOwn(
+          settings.providerInstances,
           queuedRun.providerInstanceId,
-          options?.userStarted === true ? undefined : yield* DateTime.now,
         )
-      ) {
-        return;
-      }
-      // Waits without a hold: lowering the thread's mode starts the queue again.
-      if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
-        return;
-      }
-      // Failed worktree creation would run queued work in the project checkout; wait for the user.
-      const failedRun = latestExecutedRun(projection.runs);
-      const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
-      const failedRunId =
-        options?.latestRunEnded === true && failedRun?.status === "failed"
-          ? failedRun.id
-          : options?.failedRunId;
-      const failureClass =
-        failedRun && failedRunId !== undefined && failedRun.id === failedRunId
-          ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
+          ? settings.providerInstances[queuedRun.providerInstanceId]
           : undefined;
-      const worktreeMissing =
-        endedRunId !== undefined &&
-        failedRun?.id === endedRunId &&
-        failedRun.startedAt === null &&
-        failedRun.workspacePreparation?.type === "worktree" &&
-        projection.thread.worktreePath === null;
-      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      const projectOverride =
-        settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
-          queuedRun.providerInstanceId
-        ]?.enabled;
-      const machineInstance = Object.hasOwn(
-        settings.providerInstances,
-        queuedRun.providerInstanceId,
-      )
-        ? settings.providerInstances[queuedRun.providerInstanceId]
-        : undefined;
-      const instanceDisabledForProject =
-        projectOverride !== undefined
-          ? !projectOverride
-          : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
-      const providerFailed =
-        failureClass !== undefined &&
-        failureClass !== "validation_error" &&
-        failedRun?.providerInstanceId === queuedRun.providerInstanceId;
-      if (worktreeMissing || instanceDisabledForProject || providerFailed) {
-        // A buffered wake prompts nothing: it replays output the CLI already produced.
-        const wakes =
-          worktreeMissing || instanceDisabledForProject
-            ? []
-            : queuedRunsInDeliveryOrder(projection).filter((run) => {
-                const message = projection.messages.find(
-                  (candidate) => candidate.id === run.userMessageId,
-                );
-                return (
-                  run.queueHeld !== true &&
-                  message !== undefined &&
-                  isBufferedProviderNotification(message)
-                );
-              });
-        const now = yield* DateTime.now;
-        yield* writeSystemEvents(
-          projection.runs
-            .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
-            .map((run) => ({
+        const instanceDisabledForProject =
+          projectOverride !== undefined
+            ? !projectOverride
+            : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
+        const isScheduledQueuedMessage = queuedMessage?.scheduledTaskId !== undefined;
+        const queuedPrelaunchDenial =
+          queuedMessage !== undefined &&
+          messageRequiresPrelaunchPolicy(queuedMessage) &&
+          settings.orchestrationPrelaunchPolicy.enabled
+            ? yield* evaluateRunPrelaunchPolicy({
+                settings,
+                nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+                thread: projection.thread,
+                modelSelection,
+                surface: isScheduledQueuedMessage
+                  ? "scheduled_task_queue_start"
+                  : "mcp_queue_start",
+              }).pipe(Effect.map((decision) => (decision.allowed ? undefined : decision)))
+            : undefined;
+        const blockedByPrelaunchPolicy = queuedPrelaunchDenial !== undefined;
+        if (queuedPrelaunchDenial !== undefined) {
+          yield* Effect.logWarning(
+            isScheduledQueuedMessage
+              ? "orchestration-prelaunch-policy.scheduled-queue-held"
+              : "orchestration-prelaunch-policy.queue-held",
+            {
+              threadId,
+              runId: queuedRun.id,
+              ...(isScheduledQueuedMessage
+                ? { scheduledTaskId: queuedMessage?.scheduledTaskId }
+                : { creationSource: queuedMessage?.creationSource }),
+              providerInstanceId: modelSelection.instanceId,
+              model: modelSelection.model,
+              projectId: projection.thread.projectId,
+              reason: formatPrelaunchPolicyDenial(queuedPrelaunchDenial),
+            },
+          );
+        }
+        const providerFailed =
+          failureClass !== undefined &&
+          failureClass !== "validation_error" &&
+          failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+        if (
+          blockedByPrelaunchPolicy &&
+          !worktreeMissing &&
+          !instanceDisabledForProject &&
+          !providerFailed
+        ) {
+          const now = yield* DateTime.now;
+          yield* writeSystemEvents([
+            {
               type: "run.updated" as const,
               threadId,
-              runId: run.id,
-              providerInstanceId: run.providerInstanceId,
+              runId: storedQueuedRun.id,
+              ...(storedQueuedRun.rootNodeId === null
+                ? {}
+                : { nodeId: storedQueuedRun.rootNodeId }),
+              providerInstanceId: storedQueuedRun.providerInstanceId,
               occurredAt: now,
-              payload: { ...run, queueHeld: true },
-            })),
-        );
-        return wakes.length > 0;
+              payload: { ...storedQueuedRun, queueHeld: true },
+            },
+          ]);
+          if (options?.queuedRunId !== undefined) {
+            return false;
+          }
+          projection = yield* readCommandProjection(threadId);
+          storedQueuedRun = nextQueuedRun(projection);
+          continue;
+        }
+        if (worktreeMissing || instanceDisabledForProject || providerFailed) {
+          // A buffered wake prompts nothing: it replays output the CLI already produced.
+          const wakes =
+            worktreeMissing || instanceDisabledForProject
+              ? []
+              : queuedRunsInDeliveryOrder(projection).filter((run) => {
+                  const message = projection.messages.find(
+                    (candidate) => candidate.id === run.userMessageId,
+                  );
+                  return (
+                    run.queueHeld !== true &&
+                    message !== undefined &&
+                    isBufferedProviderNotification(message)
+                  );
+                });
+          const now = yield* DateTime.now;
+          yield* writeSystemEvents(
+            projection.runs
+              .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
+              .map((run) => ({
+                type: "run.updated" as const,
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, queueHeld: true },
+              })),
+          );
+          return wakes.length > 0;
+        }
+        break;
+      }
+      if (
+        storedQueuedRun === undefined ||
+        modelSelection === undefined ||
+        queuedRun === undefined ||
+        settings === undefined
+      ) {
+        return false;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
@@ -6576,6 +6715,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const steeringForceRestartFromCapabilities = (input: {
+    readonly forceRestart?: boolean;
+    readonly selectionMustApplyNow?: boolean;
+    readonly targetProviderInstanceId: ModelSelection["instanceId"];
+    readonly modelSelection: ModelSelection;
+    readonly attachmentsCount: number;
+    readonly capabilities: {
+      readonly turns: { readonly activeSteeringAcceptsAttachments?: boolean | undefined };
+    };
+  }): boolean =>
+    input.forceRestart === true ||
+    input.selectionMustApplyNow === true ||
+    input.targetProviderInstanceId !== input.modelSelection.instanceId ||
+    (input.attachmentsCount > 0 &&
+      input.capabilities.turns.activeSteeringAcceptsAttachments === false);
+
+  const prelaunchSelectionsForSteering = (input: {
+    readonly steeringPolicy: "active_steering" | "interrupt_restart";
+    readonly targetModelSelection: ModelSelection | undefined;
+    readonly modelSelection: ModelSelection;
+    readonly steerCarriesSelection: boolean;
+  }): ReadonlyArray<ModelSelection> => {
+    if (input.steeringPolicy === "interrupt_restart") {
+      return [input.modelSelection];
+    }
+    const activeSelection = input.targetModelSelection ?? input.modelSelection;
+    if (
+      input.steerCarriesSelection &&
+      input.targetModelSelection !== undefined &&
+      !modelSelectionsEqual(input.targetModelSelection, input.modelSelection)
+    ) {
+      return [activeSelection, input.modelSelection];
+    }
+    return [activeSelection];
+  };
+
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2Command,
@@ -6843,18 +7018,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const selectionMustApplyNow =
       selectionChanged &&
       (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
-    const attachmentsNeedRestart =
-      input.attachments.length > 0 &&
-      session.providerSession.capabilities.turns.activeSteeringAcceptsAttachments === false;
     const steeringPolicy = yield* mapDispatchError(input.command)(
       commandPolicy.decideSteeringExecution({
         commandId: input.command.commandId,
         threadId: input.command.threadId,
         providerInstanceId: targetRun.providerInstanceId,
         capabilities: session.providerSession.capabilities,
-        forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
+        forceRestart: steeringForceRestartFromCapabilities({
+          forceRestart: input.forceRestart,
+          selectionMustApplyNow,
+          targetProviderInstanceId: targetRun.providerInstanceId,
+          modelSelection: input.modelSelection,
+          attachmentsCount: input.attachments.length,
+          capabilities: session.providerSession.capabilities,
+        }),
       }),
     );
+    if (messageRequiresPrelaunchPolicy(input)) {
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      if (settings.orchestrationPrelaunchPolicy.enabled) {
+        const steerCarriesSelection =
+          input.delegatedCompletion === undefined && input.notification === undefined;
+        const policySelections = prelaunchSelectionsForSteering({
+          steeringPolicy,
+          targetModelSelection: targetRun.modelSelection,
+          modelSelection: input.modelSelection,
+          steerCarriesSelection,
+        });
+        const surface =
+          input.command.type === "queued-message.promote-to-steer"
+            ? input.scheduledTaskId !== undefined
+              ? "scheduled_task_promote_steer"
+              : "mcp_promote_steer"
+            : input.scheduledTaskId !== undefined
+              ? "scheduled_task_dispatch"
+              : "mcp_dispatch";
+        for (const policyModelSelection of policySelections) {
+          const decision = yield* evaluateRunPrelaunchPolicy({
+            settings,
+            nowMs: DateTime.toEpochMillis(now),
+            thread: input.projection.thread,
+            modelSelection: policyModelSelection,
+            surface,
+          });
+          if (!decision.allowed) {
+            return yield* new OrchestratorDispatchError({
+              commandId: input.command.commandId,
+              commandType: input.command.type,
+              cause: formatPrelaunchPolicyDenial(decision),
+            });
+          }
+        }
+      }
+    }
 
     if (steeringPolicy === "active_steering") {
       yield* refuseAboveDispatchModeLimit(
@@ -8162,17 +8378,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+      const steerModelSelection =
+        delegatedCompletion === undefined && notification === undefined
+          ? modelSelection
+          : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
+            modelSelection);
+      if (messageRequiresPrelaunchPolicy(command)) {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        if (settings.orchestrationPrelaunchPolicy.enabled) {
+          const decision = yield* evaluateRunPrelaunchPolicy({
+            settings,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+            thread: projection.thread,
+            modelSelection: steerModelSelection,
+            surface:
+              command.scheduledTaskId !== undefined ? "scheduled_task_dispatch" : "mcp_dispatch",
+          });
+          if (!decision.allowed) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: formatPrelaunchPolicyDenial(decision),
+            });
+          }
+        }
+      }
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
         projection,
-        modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+        modelSelection: steerModelSelection,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
@@ -8262,6 +8499,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = queueTailModelSelection(projection);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+    if (messageRequiresPrelaunchPolicy(command) && startsOrQueuesRun) {
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      if (settings.orchestrationPrelaunchPolicy.enabled) {
+        const decision = yield* evaluateRunPrelaunchPolicy({
+          settings,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          thread: projection.thread,
+          modelSelection,
+          surface:
+            command.scheduledTaskId !== undefined ? "scheduled_task_dispatch" : "mcp_dispatch",
+        });
+        if (!decision.allowed) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: formatPrelaunchPolicyDenial(decision),
+          });
+        }
+      }
+    }
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
@@ -12376,12 +12633,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const targetMessage = projection.messages.find(
       (message) => message.id === target?.userMessageId,
     );
+    const requiresPrelaunchPolicy = messageRequiresPrelaunchPolicy(queuedMessage);
+    const promoteSurface =
+      queuedMessage.scheduledTaskId !== undefined
+        ? "scheduled_task_promote_steer"
+        : "mcp_promote_steer";
+    const ensurePromotePrelaunchAllowed = Effect.fn("Orchestrator.ensurePromotePrelaunchAllowed")(
+      function* (policyModelSelection: ModelSelection) {
+        if (!requiresPrelaunchPolicy) return;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        if (!settings.orchestrationPrelaunchPolicy.enabled) return;
+        const decision = yield* evaluateRunPrelaunchPolicy({
+          settings,
+          nowMs: DateTime.toEpochMillis(now),
+          thread: projection.thread,
+          modelSelection: policyModelSelection,
+          surface: promoteSurface,
+        });
+        if (!decision.allowed) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: formatPrelaunchPolicyDenial(decision),
+          });
+        }
+      },
+    );
     // A compacting turn cannot take steering input, so steering skips the compaction instead.
     if (
       target !== undefined &&
       targetMessage !== undefined &&
       isCompactionCommandMessage(targetMessage)
     ) {
+      yield* ensurePromotePrelaunchAllowed(modelSelection);
       if (goalCommand !== null) {
         yield* ensureGoalCommandSupported(command, queuedMessage, modelSelection.instanceId);
       }
@@ -12425,6 +12709,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
     if (goalCommand !== null || isSlashCommand(queuedMessage)) {
+      yield* ensurePromotePrelaunchAllowed(modelSelection);
       if (goalCommand !== null) {
         yield* ensureGoalCommandSupported(command, queuedMessage, modelSelection.instanceId);
       }
@@ -12479,14 +12764,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .get(target.providerInstanceId)
         .pipe(mapDispatchError(command));
       const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-      yield* commandPolicy
+      const selectionChanged = !modelSelectionsEqual(target.modelSelection, modelSelection);
+      const providerInstanceChanged = target.providerInstanceId !== modelSelection.instanceId;
+      const knownForceRestart = steeringForceRestartFromCapabilities({
+        targetProviderInstanceId: target.providerInstanceId,
+        modelSelection,
+        attachmentsCount: queuedMessage.attachments.length,
+        capabilities,
+      });
+      const parkedSteeringPolicy = yield* commandPolicy
         .decideSteeringExecution({
           commandId: command.commandId,
           threadId: command.threadId,
           providerInstanceId: target.providerInstanceId,
           capabilities,
+          forceRestart: knownForceRestart,
         })
         .pipe(mapDispatchError(command));
+      const canInterruptRestart =
+        capabilities.turns.supportsInterrupt &&
+        capabilities.turns.supportsSteeringByInterruptRestart;
+      // Live sessionCapabilities decide planSelectionTransition, so defer checking the
+      // parked target selection until deliverDeferredSteers runs the live guard.
+      const deferTargetPrelaunchCheck =
+        parkedSteeringPolicy === "active_steering" &&
+        selectionChanged &&
+        !providerInstanceChanged &&
+        canInterruptRestart;
+      const policySelections = deferTargetPrelaunchCheck
+        ? [modelSelection]
+        : prelaunchSelectionsForSteering({
+            steeringPolicy: parkedSteeringPolicy,
+            targetModelSelection: target.modelSelection,
+            modelSelection,
+            steerCarriesSelection: true,
+          });
+      for (const policyModelSelection of policySelections) {
+        yield* ensurePromotePrelaunchAllowed(policyModelSelection);
+      }
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
@@ -12497,6 +12812,82 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...queuedRun, steerWhenReadyRunId: target.id },
       });
       return;
+    }
+    if (requiresPrelaunchPolicy && target !== undefined && target.status === "running") {
+      const targetProviderThread = projection.providerThreads.find(
+        (candidate) => candidate.id === target.providerThreadId,
+      );
+      const targetSessionOption =
+        targetProviderThread !== undefined && targetProviderThread.providerSessionId !== null
+          ? yield* providerSessions.get(targetProviderThread.providerSessionId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause,
+                  }),
+              ),
+            )
+          : Option.none();
+      if (Option.isSome(targetSessionOption)) {
+        const targetSession = targetSessionOption.value;
+        const selectionChanged = !modelSelectionsEqual(target.modelSelection, modelSelection);
+        const providerInstanceChanged = target.providerInstanceId !== modelSelection.instanceId;
+        const selectionTransition =
+          selectionChanged && !providerInstanceChanged
+            ? yield* providerAdapters.get(target.providerInstanceId).pipe(
+                Effect.flatMap((adapter) =>
+                  adapter.planSelectionTransition({
+                    current: target.modelSelection,
+                    target: modelSelection,
+                    sessionCapabilities: targetSession.providerSession.capabilities,
+                  }),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProviderAdapterError({
+                      commandId: command.commandId,
+                      providerInstanceId: target.providerInstanceId,
+                      cause,
+                    }),
+                ),
+              )
+            : null;
+        if (selectionTransition?.type === "reject") {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: selectionTransition.reason,
+          });
+        }
+        const selectionMustApplyNow =
+          selectionChanged &&
+          (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
+        const steeringPolicy = yield* mapDispatchError(command)(
+          commandPolicy.decideSteeringExecution({
+            commandId: command.commandId,
+            threadId: command.threadId,
+            providerInstanceId: target.providerInstanceId,
+            capabilities: targetSession.providerSession.capabilities,
+            forceRestart: steeringForceRestartFromCapabilities({
+              selectionMustApplyNow,
+              targetProviderInstanceId: target.providerInstanceId,
+              modelSelection,
+              attachmentsCount: queuedMessage.attachments.length,
+              capabilities: targetSession.providerSession.capabilities,
+            }),
+          }),
+        );
+        for (const policyModelSelection of prelaunchSelectionsForSteering({
+          steeringPolicy,
+          targetModelSelection: target.modelSelection,
+          modelSelection,
+          steerCarriesSelection: true,
+        })) {
+          yield* ensurePromotePrelaunchAllowed(policyModelSelection);
+        }
+      }
     }
     yield* emitEvent({
       type: "run.updated",
@@ -17302,7 +17693,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             if (run === undefined) return;
             const pending = projection.runs
               .filter(
-                (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
+                (queued) =>
+                  queued.status === "queued" &&
+                  queued.queueHeld !== true &&
+                  queued.steerWhenReadyRunId === run.id,
               )
               .toSorted(
                 (left, right) =>
@@ -17318,6 +17712,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 queuedRunId: queued.id,
                 targetRunId: run.id,
               }).pipe(
+                Effect.catchTags({
+                  OrchestratorDispatchError: (error) => {
+                    const denial = extractPrelaunchPolicyDenialMessage(error);
+                    if (denial === undefined) {
+                      return Effect.fail(error);
+                    }
+                    return Effect.gen(function* () {
+                      const latest = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+                        runStatuses: ["queued"],
+                      });
+                      const latestQueued = latest.runs.find(
+                        (candidate) => candidate.id === queued.id,
+                      );
+                      if (latestQueued !== undefined && latestQueued.queueHeld !== true) {
+                        const { steerWhenReadyRunId: _steerWhenReadyRunId, ...heldRun } =
+                          latestQueued;
+                        const now = yield* DateTime.now;
+                        yield* writeSystemEvents([
+                          {
+                            type: "run.updated",
+                            threadId,
+                            runId: latestQueued.id,
+                            ...(latestQueued.rootNodeId === null
+                              ? {}
+                              : { nodeId: latestQueued.rootNodeId }),
+                            providerInstanceId: latestQueued.providerInstanceId,
+                            occurredAt: now,
+                            payload: { ...heldRun, queueHeld: true },
+                          },
+                        ]);
+                      }
+                      yield* Effect.logWarning(
+                        "orchestration-prelaunch-policy.deferred-steer-held",
+                        {
+                          threadId,
+                          runId: queued.id,
+                          reason: denial,
+                        },
+                      );
+                    });
+                  },
+                }),
                 Effect.catchCause((cause) =>
                   Effect.logWarning("Failed to deliver a deferred steer", {
                     threadId,
