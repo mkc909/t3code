@@ -446,6 +446,7 @@ const make = Effect.gen(function* () {
         if (remoteProvider !== undefined) {
           let mergedModels = mergeRemoteModels([], remoteProvider.models);
           const omitted = (remoteProvider.omittedModels ?? 0) > 0;
+          const initialCatalogFiltered = remoteProvider.catalogFiltered === true;
           const fetchSearch = (search: string) =>
             forwarding.call(scope, RemoteCapabilitiesTool, target.environmentId, { search }).pipe(
               Effect.map((capabilities) => {
@@ -455,22 +456,28 @@ const make = Effect.gen(function* () {
                 return {
                   models: provider?.models ?? [],
                   omittedModels: provider?.omittedModels ?? 0,
+                  catalogFiltered: provider?.catalogFiltered === true,
                 };
               }),
             );
           if (omitted || !mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
             const modelSearch = yield* fetchSearch(model);
             mergedModels = mergeRemoteModels(mergedModels, modelSearch.models);
-            if (
-              !mergedModels.some((entry) => matchesRemoteModel(entry, model)) &&
-              modelSearch.omittedModels > 0
-            ) {
+            if (!mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
               identityIncomplete = true;
               incompleteDetail =
-                "Remote capabilities search was truncated before confirming the target model identity";
+                modelSearch.omittedModels > 0
+                  ? "Remote capabilities search was truncated before confirming the target model identity"
+                  : modelSearch.catalogFiltered
+                    ? "Remote capabilities filtered the target model from the catalog before confirming its identity"
+                    : "Remote capabilities did not advertise the target model identity";
             }
           }
-          if (remoteProvider.driverKind === "antigravity" && model.includes("-") && omitted) {
+          if (
+            remoteProvider.driverKind === "antigravity" &&
+            model.includes("-") &&
+            (omitted || initialCatalogFiltered)
+          ) {
             let prefix = model;
             let prefixQueries = 0;
             while (prefix.includes("-")) {
@@ -496,6 +503,10 @@ const make = Effect.gen(function* () {
                 identityIncomplete = true;
                 incompleteDetail =
                   "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
+              } else if (prefixSearch.catalogFiltered) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities filtered matching models before confirming the Antigravity base family";
               }
             }
           }
@@ -514,6 +525,8 @@ const make = Effect.gen(function* () {
           });
         } else {
           modelAliases = collectProviderModelAliases({ provider: localProvider, model });
+          identityIncomplete = true;
+          incompleteDetail = "Remote capabilities did not include the target provider catalog";
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const decision = evaluatePrelaunchPolicy({

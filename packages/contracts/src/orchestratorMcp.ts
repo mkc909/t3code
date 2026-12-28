@@ -671,6 +671,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   ),
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */
   omittedModels: Schema.optional(NonNegativeInt),
+  /** True when preferences or policy hid advertised models matching this query. */
+  catalogFiltered: Schema.optional(Schema.Boolean),
   runtimeModes: Schema.optional(Schema.Array(RuntimeMode)),
   canRunChildTask: Schema.Boolean,
   canRunCrossProviderChildTask: Schema.Boolean,

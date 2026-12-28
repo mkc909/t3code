@@ -6507,6 +6507,257 @@ describe("OrchestratorMcpService provider resolution", () => {
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
         }),
     );
+
+    it.effect(
+      "ranks exact slug and alias matches on provider-word queries within the 8-model cap",
+      () =>
+        Effect.gen(function* () {
+          const agDriver = ProviderDriverKind.make("antigravity");
+          const agWorkSeat = ProviderInstanceId.make("ag-work");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const agWorkProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: agWorkSeat,
+            driver: agDriver,
+            displayName: "ag-work",
+            models: [
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `filler-${index}`,
+                name: `Filler ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "work",
+                name: "Legacy Work Target",
+                isLegacy: true,
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "canonical-ag-work-alias",
+                name: "Canonical Alias Target",
+                aliases: ["ag-work"],
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, agWorkProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [agWorkSeat]: { driver: agDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const workCaps = yield* service.capabilities(scope, { search: "work" });
+            const workProvider = workCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.equal(workProvider.models.length, 8);
+            assert.equal(workProvider.omittedModels, 4);
+            assert.equal(workProvider.models[0]?.id, "work");
+
+            const aliasCaps = yield* service.capabilities(scope, { search: "ag-work" });
+            const aliasProvider = aliasCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.equal(aliasProvider.models.length, 8);
+            assert.equal(aliasProvider.omittedModels, 4);
+            assert.equal(aliasProvider.models[0]?.id, "canonical-ag-work-alias");
+
+            const nonExactCaps = yield* service.capabilities(scope, { search: "ag" });
+            const nonExactProvider = nonExactCaps.providers.find(
+              (provider) => provider.providerInstanceId === agWorkSeat,
+            )!;
+            assert.deepEqual(
+              nonExactProvider.models.map((model) => model.id),
+              Array.from({ length: 8 }, (_, index) => `filler-${index}`),
+            );
+            assert.equal(nonExactProvider.omittedModels, 4);
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "emits catalogFiltered only when hiddenModels or policy removes models matching the query",
+      () =>
+        Effect.gen(function* () {
+          const agDriver = ProviderDriverKind.make("antigravity");
+          const hiddenSeat = ProviderInstanceId.make("ag-hidden-seat");
+          const policySeat = ProviderInstanceId.make("ag-policy-seat");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const hiddenProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: hiddenSeat,
+            driver: agDriver,
+            models: [
+              {
+                slug: "visible-other",
+                name: "Visible Other",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "hidden-target",
+                name: "Hidden Target",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const policyProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: policySeat,
+            driver: agDriver,
+            models: [
+              {
+                slug: "visible-allowed",
+                name: "Visible Allowed",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "policy-blocked-model",
+                name: "Policy Blocked Model",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, hiddenProvider, policyProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [hiddenSeat]: { driver: agDriver, enabled: true },
+                [policySeat]: { driver: agDriver, enabled: true },
+              },
+              providerModelPreferences: {
+                [hiddenSeat]: { hiddenModels: ["hidden-target"], modelOrder: [] },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "catalog-filtered-pol",
+                version: "1",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-policy-blocked",
+                    effect: "deny",
+                    reason: "Blocked by policy.",
+                    modelPatterns: ["policy-blocked-model"],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const unfiltered = yield* service.capabilities(scope, {});
+            const unfilteredHidden = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === hiddenSeat,
+            )!;
+            const unfilteredPolicy = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === policySeat,
+            )!;
+            assert.equal(unfilteredHidden.catalogFiltered, true);
+            assert.isUndefined(unfilteredHidden.omittedModels);
+            assert.equal(unfilteredPolicy.catalogFiltered, true);
+
+            const matchHidden = yield* service.capabilities(scope, { search: "hidden-target" });
+            assert.equal(
+              matchHidden.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
+                .catalogFiltered,
+              true,
+            );
+            assert.isUndefined(
+              matchHidden.providers.find((provider) => provider.providerInstanceId === policySeat)!
+                .catalogFiltered,
+            );
+
+            const matchPolicy = yield* service.capabilities(scope, { search: "policy-blocked" });
+            assert.equal(
+              matchPolicy.providers.find((provider) => provider.providerInstanceId === policySeat)!
+                .catalogFiltered,
+              true,
+            );
+            assert.isUndefined(
+              matchPolicy.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
+                .catalogFiltered,
+            );
+
+            const matchVisibleHidden = yield* service.capabilities(scope, {
+              search: "visible-other",
+            });
+            assert.isUndefined(
+              matchVisibleHidden.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+            );
+
+            const matchVisiblePolicy = yield* service.capabilities(scope, {
+              search: "visible-allowed",
+            });
+            assert.isUndefined(
+              matchVisiblePolicy.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
+            );
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
   });
 });
 

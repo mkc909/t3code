@@ -342,6 +342,7 @@ const LISTED_MODEL_LIMIT = 8;
  */
 function listCapabilityModels(input: {
   readonly provider: ServerProvider;
+  readonly filteredOutModels?: ReadonlyArray<ServerProviderModel>;
   readonly preferences:
     | { readonly hiddenModels: ReadonlyArray<string>; readonly modelOrder: ReadonlyArray<string> }
     | undefined;
@@ -349,6 +350,10 @@ function listCapabilityModels(input: {
   readonly searchTerms: ReadonlyArray<string>;
 }) {
   const rank = new Map(input.preferences?.modelOrder.map((slug, index) => [slug, index]));
+  const hiddenByPreferences = input.provider.models.filter(
+    (model) => !model.isCustom && (input.preferences?.hiddenModels.includes(model.slug) ?? false),
+  );
+  const filteredOut = [...(input.filteredOutModels ?? []), ...hiddenByPreferences];
   const visible = input.provider.models
     .filter((model) => model.isCustom || !input.preferences?.hiddenModels.includes(model.slug))
     .toSorted((a, b) => (rank.get(a.slug) ?? rank.size) - (rank.get(b.slug) ?? rank.size));
@@ -369,19 +374,29 @@ function listCapabilityModels(input: {
       !providerWords.has(term) &&
       (!providerText.includes(term) || visible.some((model) => modelText(model).includes(term))),
   );
+  const exactQuery = input.searchTerms.join(" ");
+  const singleModelTerm = modelTerms.length === 1 ? modelTerms[0] : undefined;
+  const isExact = (value: string) => {
+    if (exactQuery.length === 0) return false;
+    const lower = value.toLowerCase();
+    return lower === exactQuery || (singleModelTerm !== undefined && lower === singleModelTerm);
+  };
+  const exactRank = (model: ServerProviderModel) => {
+    if (isExact(model.slug)) return 0;
+    if (model.aliases?.some(isExact) ?? false) return 1;
+    if (isExact(model.name)) return 2;
+    return 3;
+  };
+  const catalogFiltered =
+    input.searchTerms.length === 0
+      ? filteredOut.length > 0
+      : filteredOut.some(
+          (model) =>
+            exactRank(model) < 3 ||
+            input.searchTerms.every((term) => modelText(model).includes(term)) ||
+            (modelTerms.length > 0 && modelTerms.every((term) => modelText(model).includes(term))),
+        );
   if (modelTerms.length > 0) {
-    const exactQuery = input.searchTerms.join(" ");
-    const singleModelTerm = modelTerms.length === 1 ? modelTerms[0] : undefined;
-    const isExact = (value: string) => {
-      const lower = value.toLowerCase();
-      return lower === exactQuery || (singleModelTerm !== undefined && lower === singleModelTerm);
-    };
-    const exactRank = (model: ServerProviderModel) => {
-      if (isExact(model.slug)) return 0;
-      if (model.aliases?.some(isExact) ?? false) return 1;
-      if (isExact(model.name)) return 2;
-      return 3;
-    };
     const matches = visible
       .filter((model) => {
         const text = modelText(model);
@@ -389,16 +404,27 @@ function listCapabilityModels(input: {
       })
       .toSorted((a, b) => exactRank(a) - exactRank(b));
     const listed = matches.slice(0, LISTED_MODEL_LIMIT);
-    return { listed, omitted: matches.length - listed.length };
+    return { listed, omitted: matches.length - listed.length, catalogFiltered };
   }
-  const current = visible.filter((model) => !model.isLegacy);
+  const exactMatches =
+    input.searchTerms.length > 0
+      ? visible
+          .filter((model) => exactRank(model) < 3)
+          .toSorted((a, b) => exactRank(a) - exactRank(b))
+      : [];
+  const exactSet = new Set(exactMatches);
+  const current = visible.filter((model) => !model.isLegacy && !exactSet.has(model));
+  const ranked = [...exactMatches, ...current];
   const shown = new Set(
-    FULL_CATALOG_DRIVERS.has(input.provider.driver)
-      ? current
-      : current.slice(0, LISTED_MODEL_LIMIT),
+    FULL_CATALOG_DRIVERS.has(input.provider.driver) ? ranked : ranked.slice(0, LISTED_MODEL_LIMIT),
   );
-  const listed = visible.filter((model) => input.isPinned(model) || shown.has(model));
-  return { listed, omitted: visible.length - listed.length };
+  const listed = [
+    ...exactMatches.filter((model) => input.isPinned(model) || shown.has(model)),
+    ...visible.filter(
+      (model) => !exactSet.has(model) && (input.isPinned(model) || shown.has(model)),
+    ),
+  ];
+  return { listed, omitted: visible.length - listed.length, catalogFiltered };
 }
 
 /** Names advertised slugs to retry with: same last `/` segment first, else a short list. */
@@ -3145,8 +3171,10 @@ const make = Effect.gen(function* () {
         if (!seatDecision.allowed) {
           constraints.push(formatPrelaunchPolicyDenial(seatDecision));
         }
-        const policyAllowedModels = provider.models.filter(
-          (model) =>
+        const policyAllowedModels: Array<ServerProviderModel> = [];
+        const policyFilteredModels: Array<ServerProviderModel> = [];
+        for (const model of provider.models) {
+          if (
             evaluateCatalogModelPrelaunchPolicy({
               policy: prelaunchPolicy,
               nowMs,
@@ -3160,8 +3188,13 @@ const make = Effect.gen(function* () {
                 }),
                 projectId: parent?.thread.projectId,
               },
-            }).allowed,
-        );
+            }).allowed
+          ) {
+            policyAllowedModels.push(model);
+          } else {
+            policyFilteredModels.push(model);
+          }
+        }
         if (
           provider.models.length > 0 &&
           policyAllowedModels.length === 0 &&
@@ -3169,11 +3202,12 @@ const make = Effect.gen(function* () {
         ) {
           constraints.push(formatAllModelsBlockedConstraint(prelaunchPolicy));
         }
-        const { listed, omitted } = listCapabilityModels({
+        const { listed, omitted, catalogFiltered } = listCapabilityModels({
           provider:
             policyAllowedModels.length === provider.models.length
               ? provider
               : { ...provider, models: policyAllowedModels },
+          filteredOutModels: policyFilteredModels,
           preferences: settings.providerModelPreferences?.[provider.instanceId],
           searchTerms,
           isPinned: (model) =>
@@ -3202,6 +3236,7 @@ const make = Effect.gen(function* () {
             };
           }),
           ...(omitted === 0 ? {} : { omittedModels: omitted }),
+          ...(catalogFiltered ? { catalogFiltered: true } : {}),
           ...(provider.supportedRuntimeModes === undefined ||
           provider.supportedRuntimeModes.length === 0
             ? {}
