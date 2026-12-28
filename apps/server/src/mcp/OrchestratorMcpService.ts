@@ -370,10 +370,24 @@ function listCapabilityModels(input: {
       (!providerText.includes(term) || visible.some((model) => modelText(model).includes(term))),
   );
   if (modelTerms.length > 0) {
-    const matches = visible.filter((model) => {
-      const text = modelText(model);
-      return modelTerms.every((term) => text.includes(term));
-    });
+    const exactQuery = input.searchTerms.join(" ");
+    const singleModelTerm = modelTerms.length === 1 ? modelTerms[0] : undefined;
+    const isExact = (value: string) => {
+      const lower = value.toLowerCase();
+      return lower === exactQuery || (singleModelTerm !== undefined && lower === singleModelTerm);
+    };
+    const exactRank = (model: ServerProviderModel) => {
+      if (isExact(model.slug)) return 0;
+      if (model.aliases?.some(isExact) ?? false) return 1;
+      if (isExact(model.name)) return 2;
+      return 3;
+    };
+    const matches = visible
+      .filter((model) => {
+        const text = modelText(model);
+        return modelTerms.every((term) => text.includes(term));
+      })
+      .toSorted((a, b) => exactRank(a) - exactRank(b));
     const listed = matches.slice(0, LISTED_MODEL_LIMIT);
     return { listed, omitted: matches.length - listed.length };
   }

@@ -51,6 +51,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   collectProviderModelAliases,
+  evaluateIncompleteModelIdentityPolicy,
   evaluatePrelaunchPolicy,
   logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
@@ -67,6 +68,8 @@ const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
 const FOLLOW_MAX_BACKOFF = Duration.minutes(5);
 /** A follower that hits this many defects in a row fails its task instead of retrying. */
 const FOLLOW_MAX_DEFECTS = 3;
+/** Upper bound on remote Antigravity prefix-family lookups per delegation prelaunch check. */
+const MAX_REMOTE_CAPABILITY_PREFIX_QUERIES = 6;
 /** How a follower retries; tests step it by hand. */
 export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>(
   "t3/peer/RemoteDelegation/FollowRetrySchedule",
@@ -419,13 +422,6 @@ const make = Effect.gen(function* () {
             (entry.aliases?.some((alias) => alias.toLowerCase() === lower) ?? false)
           );
         };
-        const hasAntigravityPrefixBase = (
-          models: ReadonlyArray<RemoteModel>,
-          candidate: string,
-        ) => {
-          const lower = candidate.toLowerCase();
-          return models.some((entry) => lower.startsWith(`${entry.id.toLowerCase()}-`));
-        };
         const remoteProviders =
           resolvedRemote?.remoteProviders ??
           (yield* forwarding
@@ -445,35 +441,62 @@ const make = Effect.gen(function* () {
           target.driverKind ??
           resolveProviderDriverKind(localProvider, settings, instanceId);
         let modelAliases: ReadonlyArray<string>;
+        let identityIncomplete = false;
+        let incompleteDetail = "";
         if (remoteProvider !== undefined) {
           let mergedModels = mergeRemoteModels([], remoteProvider.models);
           const omitted = (remoteProvider.omittedModels ?? 0) > 0;
           const fetchSearch = (search: string) =>
-            forwarding
-              .call(scope, RemoteCapabilitiesTool, target.environmentId, { search })
-              .pipe(
-                Effect.map(
-                  (capabilities) =>
-                    capabilities.providers.find(
-                      (provider) => provider.providerInstanceId === instanceId,
-                    )?.models ?? [],
-                ),
-              );
+            forwarding.call(scope, RemoteCapabilitiesTool, target.environmentId, { search }).pipe(
+              Effect.map((capabilities) => {
+                const provider = capabilities.providers.find(
+                  (entry) => entry.providerInstanceId === instanceId,
+                );
+                return {
+                  models: provider?.models ?? [],
+                  omittedModels: provider?.omittedModels ?? 0,
+                };
+              }),
+            );
           if (omitted || !mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
-            mergedModels = mergeRemoteModels(mergedModels, yield* fetchSearch(model));
+            const modelSearch = yield* fetchSearch(model);
+            mergedModels = mergeRemoteModels(mergedModels, modelSearch.models);
+            if (
+              !mergedModels.some((entry) => matchesRemoteModel(entry, model)) &&
+              modelSearch.omittedModels > 0
+            ) {
+              identityIncomplete = true;
+              incompleteDetail =
+                "Remote capabilities search was truncated before confirming the target model identity";
+            }
           }
-          if (
-            remoteProvider.driverKind === "antigravity" &&
-            model.includes("-") &&
-            !hasAntigravityPrefixBase(mergedModels, model) &&
-            (omitted || remoteProvider.models.length > 0)
-          ) {
+          if (remoteProvider.driverKind === "antigravity" && model.includes("-") && omitted) {
             let prefix = model;
+            let prefixQueries = 0;
             while (prefix.includes("-")) {
               prefix = prefix.slice(0, prefix.lastIndexOf("-")).trim();
               if (prefix.length === 0) break;
-              mergedModels = mergeRemoteModels(mergedModels, yield* fetchSearch(prefix));
-              if (hasAntigravityPrefixBase(mergedModels, model)) break;
+              const prefixLower = prefix.toLowerCase();
+              if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
+                break;
+              }
+              if (prefixQueries >= MAX_REMOTE_CAPABILITY_PREFIX_QUERIES) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities prefix lookup hit the query cap before confirming the Antigravity base family";
+                break;
+              }
+              prefixQueries += 1;
+              const prefixSearch = yield* fetchSearch(prefix);
+              mergedModels = mergeRemoteModels(mergedModels, prefixSearch.models);
+              if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
+                break;
+              }
+              if (prefixSearch.omittedModels > 0) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
+              }
             }
           }
           modelAliases = collectProviderModelAliases({
@@ -492,9 +515,10 @@ const make = Effect.gen(function* () {
         } else {
           modelAliases = collectProviderModelAliases({ provider: localProvider, model });
         }
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const decision = evaluatePrelaunchPolicy({
           policy: settings.orchestrationPrelaunchPolicy,
-          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          nowMs,
           target: {
             driverKind,
             providerInstanceId: instanceId,
@@ -512,6 +536,31 @@ const make = Effect.gen(function* () {
         });
         if (!decision.allowed) {
           return yield* prelaunchPolicyFailure(decision);
+        }
+        if (identityIncomplete) {
+          const incompleteDecision = evaluateIncompleteModelIdentityPolicy({
+            policy: settings.orchestrationPrelaunchPolicy,
+            nowMs,
+            target: {
+              driverKind,
+              providerInstanceId: instanceId,
+              model,
+              role: input.role,
+              projectId: parent.thread.projectId,
+            },
+            detail: incompleteDetail,
+          });
+          if (decision.staleWarning !== true) {
+            yield* logPrelaunchPolicyWarningIfStale(incompleteDecision, {
+              surface: "remote_delegation",
+              providerInstanceId: instanceId,
+              model,
+              projectId: parent.thread.projectId,
+            });
+          }
+          if (!incompleteDecision.allowed) {
+            return yield* prelaunchPolicyFailure(incompleteDecision);
+          }
         }
       }
       const launched = yield* forwarding.call(

@@ -9,6 +9,8 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
+  type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpFailure,
   type OrchestratorMcpThreadReadInput,
   ProjectId,
   ProviderDriverKind,
@@ -682,6 +684,11 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** Optionally intercepts remote `orchestrator_capabilities` calls for truncation tests. */
+  interceptCapabilities?: (
+    input: { readonly search?: string | undefined },
+    next: () => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
+  ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -729,7 +736,28 @@ const makeLaptop = (
               }),
             ),
           ),
-          Layer.provideMerge(PeerForwarding.layer),
+          Layer.provideMerge(
+            interceptCapabilities === undefined
+              ? PeerForwarding.layer
+              : Layer.effect(
+                  PeerForwarding.PeerForwarding,
+                  Effect.gen(function* () {
+                    const forwarding = yield* PeerForwarding.PeerForwarding;
+                    const call: typeof forwarding.call = (scope, tool, environmentId, input) =>
+                      tool.name === "orchestrator_capabilities"
+                        ? (interceptCapabilities(
+                            input as { readonly search?: string | undefined },
+                            () =>
+                              forwarding.call(scope, tool, environmentId, input) as Effect.Effect<
+                                OrchestratorMcpCapabilitiesResult,
+                                OrchestratorMcpFailure
+                              >,
+                          ) as never)
+                        : forwarding.call(scope, tool, environmentId, input);
+                    return { ...forwarding, call };
+                  }),
+                ).pipe(Layer.provideMerge(PeerForwarding.layer)),
+          ),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({
               // A cold enrichment cache: the project itself reports no identity yet.
@@ -3100,4 +3128,341 @@ it.effect(
         expect(yield* Ref.get(thread.launched)).toBeNull();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("remote delegation prioritizes exact match beyond >8 competing substring results", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const crowdedProvider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("ag-crowded"),
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-09-13T00:00:00.000Z",
+        models: [
+          ...Array.from({ length: 10 }, (_, index) => ({
+            slug: `target-variant-${index}`,
+            name: `Target Variant ${index}`,
+            isCustom: false,
+            capabilities: null,
+          })),
+          {
+            slug: "target",
+            name: "Target Exact",
+            aliases: ["target-blocked-alias"],
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, [crowdedProvider]);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "crowded-exact-rank-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-target-alias",
+              effect: "deny",
+              reason: "Exact match alias blocked.",
+              modelPatterns: ["target-blocked-alias"],
+            },
+          ],
+        },
+      });
+      const denied = yield* a.call("delegate_task", {
+        task: "Should recover target alias ahead of competing substrings.",
+        mode: "async",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: crowdedProvider.instanceId,
+          model: "target",
+        },
+      });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("capability_denied");
+      expect(JSON.stringify(denied.content)).toContain("deny-target-alias");
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation fails closed when a truncated peer search omits the target model identity",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const truncatedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-truncated"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: Array.from({ length: 10 }, (_, index) => ({
+            slug: `filler-${index}`,
+            name: `Filler ${index}`,
+            isCustom: false,
+            capabilities: null,
+          })),
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [truncatedProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((result) =>
+              input.search === undefined
+                ? result
+                : {
+                    ...result,
+                    providers: result.providers.map((provider) =>
+                      provider.providerInstanceId === truncatedProvider.instanceId
+                        ? { ...provider, models: [], omittedModels: 4 }
+                        : provider,
+                    ),
+                  },
+            ),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "truncated-fail-closed-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked alias.",
+                modelPatterns: ["some-blocked-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed on truncated peer search.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: truncatedProvider.instanceId,
+            model: "unconfirmed-target",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-blocked-alias");
+        expect(JSON.stringify(denied.content)).toContain("truncated");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation resolves longest Antigravity prefix even when a shorter prefix is visible",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const antigravityPrefixProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-prefix"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family",
+              name: "Shorter Visible Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            ...Array.from({ length: 8 }, (_, index) => ({
+              slug: `filler-prefix-${index}`,
+              name: `Filler Prefix ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "family-v2",
+              name: "Longer Omitted Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-v2-high",
+              name: "Longer Variant High",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [antigravityPrefixProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "longest-prefix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-family-v2",
+                effect: "deny",
+                reason: "Longer prefix family blocked.",
+                modelPatterns: ["family-v2"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should not stop at shorter visible prefix.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityPrefixProvider.instanceId,
+            model: "family-v2-high",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-family-v2");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("remote delegation caps Antigravity prefix lookups at 6 queries and fails closed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const capProvider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("ag-cap"),
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-09-13T00:00:00.000Z",
+        models: Array.from({ length: 10 }, (_, index) => ({
+          slug: `cap-filler-${index}`,
+          name: `Cap Filler ${index}`,
+          isCustom: false,
+          capabilities: null,
+        })),
+        slashCommands: [],
+        skills: [],
+      };
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread, [capProvider]);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const searchQueries = yield* Ref.make<ReadonlyArray<string>>([]);
+      const targetModel = "p1-p2-p3-p4-p5-p6-p7-high";
+      const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+        Effect.gen(function* () {
+          if (input.search !== undefined) {
+            yield* Ref.update(searchQueries, (seen) => [...seen, input.search!]);
+          }
+          const result = yield* next();
+          if (input.search === undefined) {
+            return result;
+          }
+          return {
+            ...result,
+            providers: result.providers.map((provider) =>
+              provider.providerInstanceId === capProvider.instanceId
+                ? {
+                    ...provider,
+                    models:
+                      input.search === targetModel ? [{ id: targetModel, label: targetModel }] : [],
+                    omittedModels: input.search === targetModel ? 0 : 2,
+                  }
+                : provider,
+            ),
+          };
+        }),
+      );
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* a.settings.updateSettings({
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "prefix-cap-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-deep-family",
+              effect: "deny",
+              reason: "Blocked deep family.",
+              modelPatterns: ["p1"],
+            },
+          ],
+        },
+      });
+      const denied = yield* a.call("delegate_task", {
+        task: "Should stop prefix queries at cap and fail closed.",
+        mode: "async",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: capProvider.instanceId,
+          model: targetModel,
+        },
+      });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("capability_denied");
+      expect(JSON.stringify(denied.content)).toContain("deny-deep-family");
+      expect(JSON.stringify(denied.content)).toContain("query cap");
+      const seenSearches = yield* Ref.get(searchQueries);
+      expect(seenSearches).toEqual([
+        "p1-p2-p3-p4-p5-p6-p7-high",
+        "p1-p2-p3-p4-p5-p6-p7",
+        "p1-p2-p3-p4-p5-p6",
+        "p1-p2-p3-p4-p5",
+        "p1-p2-p3-p4",
+        "p1-p2-p3",
+        "p1-p2",
+      ]);
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

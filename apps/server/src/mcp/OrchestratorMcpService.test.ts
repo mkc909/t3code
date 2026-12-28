@@ -6401,6 +6401,112 @@ describe("OrchestratorMcpService provider resolution", () => {
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
         }),
     );
+
+    it.effect(
+      "ranks exact slug and exact alias matches ahead of substring matches beyond the 8-model limit",
+      () =>
+        Effect.gen(function* () {
+          const crowdedSeat = ProviderInstanceId.make("seat-crowded");
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const crowdedProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: crowdedSeat,
+            models: [
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `needle-variant-${index}`,
+                name: `Needle Variant ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "needle-name-match",
+                name: "needle",
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "canonical-alias-holder",
+                name: "Canonical Alias Holder",
+                aliases: ["needle"],
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "needle",
+                name: "Exact Slug Target",
+                aliases: ["needle-exact-alias"],
+                isCustom: false,
+                capabilities: null,
+              },
+              ...Array.from({ length: 10 }, (_, index) => ({
+                slug: `alias-tag-variant-${index}`,
+                name: `Alias Tag Variant ${index}`,
+                isCustom: false,
+                capabilities: null,
+              })),
+              {
+                slug: "alias-canonical-target",
+                name: "Alias Canonical Target",
+                aliases: ["alias-tag"],
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, crowdedProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [crowdedSeat]: { driver: codexDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const slugCaps = yield* service.capabilities(scope, { search: "needle" });
+            const slugModels = slugCaps.providers
+              .find((provider) => provider.providerInstanceId === crowdedSeat)!
+              .models.map((model) => model.id);
+            assert.deepEqual(slugModels.slice(0, 3), [
+              "needle",
+              "canonical-alias-holder",
+              "needle-name-match",
+            ]);
+
+            const aliasCaps = yield* service.capabilities(scope, { search: "alias-tag" });
+            const aliasModels = aliasCaps.providers
+              .find((provider) => provider.providerInstanceId === crowdedSeat)!
+              .models.map((model) => model.id);
+            assert.equal(aliasModels[0], "alias-canonical-target");
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
   });
 });
 

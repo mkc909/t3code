@@ -17,6 +17,7 @@ import {
   collectProviderModelAliases,
   evaluateCatalogModelPrelaunchPolicy,
   evaluateCatalogSeatPrelaunchPolicy,
+  evaluateIncompleteModelIdentityPolicy,
   evaluatePrelaunchPolicy,
   evaluateSeatPrelaunchPolicy,
   formatPrelaunchPolicyDenial,
@@ -692,4 +693,257 @@ describe("OrchestrationPrelaunchPolicy", () => {
         }
       }),
   );
+
+  it("evaluateIncompleteModelIdentityPolicy fails closed on applicable model-pattern rules and allows unaffected targets", () => {
+    const driverB = ProviderDriverKind.make("driver-beta");
+    const nowMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const expiredAt = "2026-11-01T00:00:00.000Z";
+    const detail = "Remote search truncated";
+
+    // Disabled policy allows.
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: { enabled: false, onExpired: "fail_closed", rules: [] },
+        nowMs,
+        target: { providerInstanceId: seatA, model: "unknown-model" },
+        detail,
+      }),
+    ).toMatchObject({ allowed: true, active: false, evaluatedRuleCount: 0 });
+
+    // Applicable model-pattern deny rule fails closed with detail prefix and stale metadata.
+    const warnPolicy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "incomplete-pol",
+      version: "3",
+      approvalRef: "APR-99",
+      expiresAt: expiredAt,
+      onExpired: "warn_only",
+      rules: [
+        {
+          id: "seat-only-rule",
+          effect: "deny",
+          reason: "Should be skipped because it has no modelPatterns.",
+          providerInstanceIds: [seatA],
+        },
+        {
+          id: "other-driver-model-rule",
+          effect: "deny",
+          reason: "Different driver.",
+          drivers: [driverB],
+          modelPatterns: ["blocked-*"],
+        },
+        {
+          id: "other-role-model-rule",
+          effect: "deny",
+          reason: "Different role.",
+          roles: ["review"],
+          modelPatterns: ["blocked-*"],
+        },
+        {
+          id: "matching-model-deny",
+          effect: "deny",
+          reason: "Blocked family.",
+          drivers: [driverA],
+          modelPatterns: ["blocked-*"],
+        },
+      ],
+    };
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: warnPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "unconfirmed-model",
+          role: "implementation",
+          projectId: projectAllowed,
+        },
+        detail,
+      }),
+    ).toEqual({
+      allowed: false,
+      kind: "owner_policy_denied",
+      policyId: "incomplete-pol",
+      policyVersion: "3",
+      staleWarning: true,
+      expiresAt: expiredAt,
+      ruleId: "matching-model-deny",
+      effect: "deny",
+      approvalRef: "APR-99",
+      reason: "Remote search truncated: Blocked family.",
+    });
+
+    // Applicable allow_only model-pattern rule denies out-of-scope project and allows in-scope project.
+    const allowOnlyPolicy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "incomplete-allow-only",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "model-allow-only",
+          effect: "allow_only",
+          reason: "Restricted model family.",
+          modelPatterns: ["restricted-*"],
+          projectIds: [projectAllowed],
+        },
+      ],
+    };
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: allowOnlyPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "unconfirmed-model",
+          projectId: projectOther,
+        },
+        detail,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      kind: "owner_policy_denied",
+      ruleId: "model-allow-only",
+      effect: "allow_only",
+      reason: "Remote search truncated: Restricted model family.",
+    });
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: allowOnlyPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "unconfirmed-model",
+          projectId: projectAllowed,
+        },
+        detail,
+      }),
+    ).toMatchObject({ allowed: true, active: true, evaluatedRuleCount: 1 });
+
+    // Unresolved driver fails closed on driver-scoped model-pattern rules.
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: {
+          enabled: true,
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "driver-scoped-model-deny",
+              effect: "deny",
+              reason: "Driver scoped model deny.",
+              drivers: [driverA],
+              modelPatterns: ["blocked-*"],
+            },
+          ],
+        },
+        nowMs,
+        target: { providerInstanceId: seatA, model: "unconfirmed-model" },
+        detail,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      kind: "owner_policy_denied",
+      ruleId: "driver-scoped-model-deny",
+      effect: "deny",
+      reason: "Remote search truncated: Driver scoped model deny.",
+    });
+
+    // Only seat/project rules (no modelPatterns) allow under warn_only and keep staleWarning.
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: {
+          enabled: true,
+          policyId: "seat-only-pol",
+          version: "2",
+          expiresAt: expiredAt,
+          onExpired: "warn_only",
+          rules: [
+            {
+              id: "seat-rule",
+              effect: "deny",
+              reason: "Seat rule only.",
+              providerInstanceIds: [seatA],
+            },
+          ],
+        },
+        nowMs,
+        target: { driverKind: driverA, providerInstanceId: seatA, model: "unconfirmed-model" },
+        detail,
+      }),
+    ).toMatchObject({
+      allowed: true,
+      active: true,
+      evaluatedRuleCount: 0,
+      staleWarning: true,
+      expiresAt: expiredAt,
+    });
+
+    // Expired fail_closed policy returns owner_policy_stale.
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: {
+          enabled: true,
+          expiresAt: expiredAt,
+          onExpired: "fail_closed",
+          rules: [],
+        },
+        nowMs,
+        target: { driverKind: driverA, providerInstanceId: seatA, model: "unconfirmed-model" },
+        detail,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      kind: "owner_policy_stale",
+      expiresAt: expiredAt,
+    });
+
+    // Unparseable rule expiry fails closed; expired model-pattern rule is skipped.
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: {
+          enabled: true,
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "bad-rule-expiry",
+              effect: "deny",
+              reason: "Bad expiry.",
+              expiresAt: "invalid-date",
+              modelPatterns: ["blocked-*"],
+            },
+          ],
+        },
+        nowMs,
+        target: { driverKind: driverA, providerInstanceId: seatA, model: "unconfirmed-model" },
+        detail,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      kind: "owner_policy_denied",
+      ruleId: "bad-rule-expiry",
+    });
+    expect(
+      evaluateIncompleteModelIdentityPolicy({
+        policy: {
+          enabled: true,
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "expired-model-rule",
+              effect: "deny",
+              reason: "Already expired.",
+              expiresAt: expiredAt,
+              modelPatterns: ["blocked-*"],
+            },
+          ],
+        },
+        nowMs,
+        target: { driverKind: driverA, providerInstanceId: seatA, model: "unconfirmed-model" },
+        detail,
+      }),
+    ).toMatchObject({ allowed: true, active: true, evaluatedRuleCount: 0 });
+  });
 });

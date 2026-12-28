@@ -298,11 +298,14 @@ function matchesRuleRoleScope(
   return !hasItems(rule.roles) || (role !== undefined && rule.roles!.includes(role));
 }
 
-export function evaluatePrelaunchPolicy(input: {
-  readonly policy: OrchestrationPrelaunchPolicy;
-  readonly nowMs: number;
-  readonly target: PrelaunchPolicyTarget;
-}): PrelaunchPolicyDecision {
+function evaluatePrelaunchPolicyCore(
+  input: {
+    readonly policy: OrchestrationPrelaunchPolicy;
+    readonly nowMs: number;
+    readonly target: PrelaunchPolicyTarget;
+  },
+  incompleteModelIdentityDetail: string | undefined,
+): PrelaunchPolicyDecision {
   const { policy, nowMs, target } = input;
   const meta = policyMeta(policy);
   if (!policy.enabled) {
@@ -363,12 +366,21 @@ export function evaluatePrelaunchPolicy(input: {
     }
 
     evaluatedRuleCount += 1;
-    if (!matchesNonDriverRuleSubject(rule, target, candidates)) {
+    const matchesSubject =
+      incompleteModelIdentityDetail === undefined
+        ? matchesNonDriverRuleSubject(rule, target, candidates)
+        : !hasItems(rule.providerInstanceIds) ||
+          rule.providerInstanceIds!.includes(target.providerInstanceId);
+    if (!matchesSubject) {
       continue;
     }
 
     const matchesProject = matchesRuleProjectScope(rule, target.projectId);
     const matchesRole = matchesRuleRoleScope(rule, target.role);
+    const reason =
+      incompleteModelIdentityDetail === undefined
+        ? rule.reason
+        : `${incompleteModelIdentityDetail}: ${rule.reason}`;
 
     if (hasItems(rule.drivers) && target.driverKind === undefined) {
       if (rule.effect === "deny") {
@@ -381,7 +393,10 @@ export function evaluatePrelaunchPolicy(input: {
             ruleId: rule.id,
             effect: "deny",
             ...(approvalRef === undefined ? {} : { approvalRef }),
-            reason: `Driver could not be resolved to verify driver-scoped policy rule: ${rule.reason}`,
+            reason:
+              incompleteModelIdentityDetail === undefined
+                ? `Driver could not be resolved to verify driver-scoped policy rule: ${rule.reason}`
+                : reason,
           };
         }
         continue;
@@ -395,7 +410,10 @@ export function evaluatePrelaunchPolicy(input: {
           ruleId: rule.id,
           effect: "allow_only",
           ...(approvalRef === undefined ? {} : { approvalRef }),
-          reason: `Driver could not be resolved to verify driver-scoped allow_only policy rule: ${rule.reason}`,
+          reason:
+            incompleteModelIdentityDetail === undefined
+              ? `Driver could not be resolved to verify driver-scoped allow_only policy rule: ${rule.reason}`
+              : reason,
         };
       }
       continue;
@@ -415,7 +433,7 @@ export function evaluatePrelaunchPolicy(input: {
           ruleId: rule.id,
           effect: "deny",
           ...(approvalRef === undefined ? {} : { approvalRef }),
-          reason: rule.reason,
+          reason,
         };
       }
       continue;
@@ -430,7 +448,7 @@ export function evaluatePrelaunchPolicy(input: {
         ruleId: rule.id,
         effect: "allow_only",
         ...(approvalRef === undefined ? {} : { approvalRef }),
-        reason: rule.reason,
+        reason,
       };
     }
   }
@@ -442,6 +460,40 @@ export function evaluatePrelaunchPolicy(input: {
     ...meta,
     ...staleMeta,
   };
+}
+
+export function evaluatePrelaunchPolicy(input: {
+  readonly policy: OrchestrationPrelaunchPolicy;
+  readonly nowMs: number;
+  readonly target: PrelaunchPolicyTarget;
+}): PrelaunchPolicyDecision {
+  return evaluatePrelaunchPolicyCore(input, undefined);
+}
+
+/** Fails closed for applicable model-pattern rules when remote model identity is incomplete. */
+export function evaluateIncompleteModelIdentityPolicy(input: {
+  readonly policy: OrchestrationPrelaunchPolicy;
+  readonly nowMs: number;
+  readonly target: {
+    readonly driverKind?: ProviderDriverKind | undefined;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly model: string;
+    readonly role?: OrchestrationPrelaunchTaskRole | undefined;
+    readonly projectId?: ProjectId | undefined;
+  };
+  readonly detail: string;
+}): PrelaunchPolicyDecision {
+  return evaluatePrelaunchPolicyCore(
+    {
+      policy: {
+        ...input.policy,
+        rules: input.policy.rules.filter((rule) => hasItems(rule.modelPatterns)),
+      },
+      nowMs: input.nowMs,
+      target: input.target,
+    },
+    input.detail,
+  );
 }
 
 /** Evaluates only rules without modelPatterns so a model rule never disables an entire seat. */
