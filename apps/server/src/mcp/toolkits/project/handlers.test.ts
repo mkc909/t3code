@@ -1937,3 +1937,74 @@ it.effect(
       expect(launched).toHaveLength(1);
     }),
 );
+
+it.effect(
+  "t3_thread_launch canonicalizes case-insensitive advertised slugs while preserving non-slug aliases",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const instanceId = ProviderInstanceId.make("codex-canonical-seat");
+      const provider: ServerProvider = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-28T00:00:00.000Z",
+        models: [
+          { slug: "Model-X", name: "Model X", isCustom: false, capabilities: null },
+          {
+            slug: "model-y",
+            name: "Model Y",
+            aliases: ["model-x", "y-alias"],
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: { instanceId, model: "Model-X" },
+        providers: [provider],
+        launched,
+      });
+      const built = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(harness.dependencies),
+          ),
+        ),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(Effect.provide(built));
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(built));
+
+      const canonicalResult = yield* launch({
+        title: "Case-variant slug",
+        projectId: harness.projectId,
+        clientRequestId: "canon-slug-1",
+        modelSelection: { instanceId, model: "model-x" },
+      });
+      expect(canonicalResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId, model: "Model-X" },
+      });
+      expect(launched[0]?.modelSelection).toEqual({ instanceId, model: "Model-X" });
+
+      const aliasResult = yield* launch({
+        title: "Non-slug alias",
+        projectId: harness.projectId,
+        clientRequestId: "alias-preserve-1",
+        modelSelection: { instanceId, model: "y-alias" },
+      });
+      expect(aliasResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId, model: "y-alias" },
+      });
+      expect(launched[1]?.modelSelection).toEqual({ instanceId, model: "y-alias" });
+    }),
+);

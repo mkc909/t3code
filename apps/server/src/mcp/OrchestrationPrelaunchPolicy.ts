@@ -175,6 +175,18 @@ export function findAdvertisedProviderModel<
   );
 }
 
+export function canonicalizeAdvertisedModelSlug<
+  T extends {
+    readonly slug: string;
+    readonly aliases?: ReadonlyArray<string> | undefined;
+  },
+>(provider: { readonly models: ReadonlyArray<T> } | undefined, model: string): string {
+  const advertised = findAdvertisedProviderModel(provider, model);
+  return advertised !== undefined && advertised.slug.toLowerCase() === model.toLowerCase()
+    ? advertised.slug
+    : model;
+}
+
 /**
  * Mirrors AntigravityAcpSupport.ts legacy prefix-family matching: match the
  * longest advertised slug where `model` starts with `${slug}-`, even when no

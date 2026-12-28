@@ -5426,7 +5426,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 {
                   slug: "model-y",
                   name: "Model Y",
-                  aliases: ["model-x"],
+                  aliases: ["model-x", "y-alias"],
                   isCustom: false,
                   capabilities: {
                     optionDescriptors: [{ id: "optY", label: "Opt Y", type: "boolean" }],
@@ -5463,6 +5463,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.equal(allowed.status, "running");
           assert.equal(commands.length, 1);
+          assert.deepEqual(commands[0]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "Model-X",
+            options: [{ id: "optX", value: true }],
+          });
 
           yield* settings.updateSettings({
             orchestrationPrelaunchPolicy: {
@@ -5490,6 +5495,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(denied.code, "capability_denied");
           assert.include(denied.message, "deny-model-x");
           assert.equal(commands.length, 1);
+
+          const aliasAllowed = yield* service.delegateTask(scope, {
+            task: "Non-slug alias spelling must be preserved when dispatched.",
+            target: yield* decodeTarget({ model: "y-alias", options: { optY: true } }),
+            mode: "async",
+          });
+          assert.equal(aliasAllowed.status, "running");
+          assert.equal(commands.length, 2);
+          assert.deepEqual(commands[1]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "y-alias",
+            options: [{ id: "optY", value: true }],
+          });
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
       }),
   );

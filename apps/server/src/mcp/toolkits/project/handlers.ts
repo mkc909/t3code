@@ -47,6 +47,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import {
+  canonicalizeAdvertisedModelSlug,
   collectProviderModelAliases,
   evaluatePrelaunchPolicy,
   logPrelaunchPolicyWarningIfStale,
@@ -372,14 +373,21 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             });
             if (provider === undefined) return requestedSelection;
             yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+            const canonicalModel = canonicalizeAdvertisedModelSlug(provider, model);
             const options = yield* OrchestrationMcp.validateModelOptions(
               provider,
-              model,
+              canonicalModel,
               requestedSelection.options,
             );
-            return options === undefined || options === requestedSelection.options
+            const nextOptions = options === undefined ? requestedSelection.options : options;
+            return canonicalModel === requestedSelection.model &&
+              nextOptions === requestedSelection.options
               ? requestedSelection
-              : { ...requestedSelection, options };
+              : {
+                  ...requestedSelection,
+                  model: canonicalModel,
+                  ...(nextOptions === undefined ? {} : { options: nextOptions }),
+                };
           });
           const checked = validateSelection(yield* registry.getProviders);
           validatedModelSelection = yield* cwd === undefined

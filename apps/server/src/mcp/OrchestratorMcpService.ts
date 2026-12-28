@@ -125,6 +125,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  canonicalizeAdvertisedModelSlug,
   collectProviderModelAliases,
   evaluateCatalogModelPrelaunchPolicy,
   evaluateCatalogSeatPrelaunchPolicy,
@@ -2013,8 +2014,13 @@ const make = Effect.gen(function* () {
     }
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, model);
     const advertised = advertisedModel(provider, model);
+    const dispatchedModel = canonicalizeAdvertisedModelSlug(provider, model);
     const descriptors = advertised?.capabilities?.optionDescriptors;
-    const requestedOptions = yield* validateModelOptions(provider, model, input.target?.options);
+    const requestedOptions = yield* validateModelOptions(
+      provider,
+      dispatchedModel,
+      input.target?.options,
+    );
     if (input.skipAgentModeRefusal !== true) {
       yield* refuseAgentModePick({
         callerRuntimeMode: input.parent.thread.runtimeMode,
@@ -2029,7 +2035,7 @@ const make = Effect.gen(function* () {
 
     const inheritsOptions =
       instanceId === inheritedSelection.instanceId &&
-      (advertised?.slug ?? model) ===
+      (advertised?.slug ?? dispatchedModel) ===
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
     let options = inheritsOptions
       ? knownOptions(
@@ -2059,10 +2065,10 @@ const make = Effect.gen(function* () {
         target: {
           driverKind: provider.driver,
           providerInstanceId: provider.instanceId,
-          model,
+          model: dispatchedModel,
           modelAliases: collectProviderModelAliases({
             provider,
-            model,
+            model: dispatchedModel,
             extraValues: [requestedModel, antigravityTarget?.model],
             options,
           }),
@@ -2073,7 +2079,7 @@ const make = Effect.gen(function* () {
       yield* logPrelaunchPolicyWarningIfStale(decision, {
         surface: "resolve_target",
         providerInstanceId: provider.instanceId,
-        model,
+        model: dispatchedModel,
         projectId: input.parent.thread.projectId,
       });
       if (!decision.allowed) {
@@ -2081,7 +2087,11 @@ const make = Effect.gen(function* () {
       }
     }
     return {
-      modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+      modelSelection: {
+        instanceId,
+        model: dispatchedModel,
+        ...(options === undefined ? {} : { options }),
+      },
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
   });
