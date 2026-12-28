@@ -7606,3 +7606,297 @@ it.effect(
       );
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 skips archiveOnly unload when a sibling delta renews the session pin during the child probe",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const childProbeIndex = yield* Ref.make(0);
+      const sessionProbeIndex = yield* Ref.make(0);
+      const archiveProbeEntered = yield* Deferred.make<void>();
+      const blockArchiveProbe = yield* Deferred.make<void>();
+      const sentinels = yield* Queue.unbounded<string>();
+      const threadDeferredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const sessionDeferredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const sessionExpiredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const unloads = yield* Queue.unbounded<string>();
+      const parentThreadId = ThreadId.make("thread-psm-archive-only-pin-race-parent");
+      const childThreadId = ThreadId.make("thread-psm-archive-only-pin-race-child");
+      const captureLogs = Logger.layer([
+        Logger.make(({ message }) => {
+          if (!Array.isArray(message)) return;
+          const payload =
+            typeof message[1] === "object" && message[1] !== null
+              ? (message[1] as Record<string, unknown>)
+              : {};
+          if (message[0] === "orchestration-v2.driver-session.idle-thread-unload-deferred") {
+            Queue.offerUnsafe(threadDeferredLogs, payload);
+          } else if (message[0] === "orchestration-v2.driver-session.idle-release-deferred") {
+            Queue.offerUnsafe(sessionDeferredLogs, payload);
+          } else if (message[0] === "orchestration-v2.driver-session.idle-release-pin-expired") {
+            Queue.offerUnsafe(sessionExpiredLogs, payload);
+          }
+        }),
+      ]);
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const parentRunId = idAllocator.derive.run({ threadId: parentThreadId, ordinal: 1 });
+        const childRunId = idAllocator.derive.run({ threadId: childThreadId, ordinal: 1 });
+        const taskId = idAllocator.derive.rootNode({ runId: childRunId });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const parentProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: parentThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-parent",
+        });
+        const childProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: childThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-child",
+        });
+        const itemId = TurnItemId.make("turn-item:archive-only-pin-race");
+        const childCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: childThreadId,
+          now,
+          delegatedBy: parentThreadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: parentThreadId, now }),
+            {
+              ...childCreated,
+              payload: { ...childCreated.payload, forkedFrom: { type: "node", nodeId: taskId } },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: parentThreadId }),
+              type: "subagent.updated",
+              threadId: parentThreadId,
+              nodeId: taskId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: taskId,
+                threadId: parentThreadId,
+                runId: parentRunId,
+                parentNodeId: idAllocator.derive.rootNode({ runId: parentRunId }),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: CODEX_DRIVER,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId,
+                nativeTaskRef: null,
+                prompt: "Delegated work",
+                title: null,
+                model: null,
+                completionDelivery: { state: "delivered", observedByRunId: null },
+                status: "completed",
+                result: "Done.",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: parentThreadId }),
+              type: "turn-item.updated",
+              threadId: parentThreadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: itemId,
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: idAllocator.derive.rootNode({ runId: parentRunId }),
+                providerThreadId: parentProviderThread.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "command_execution",
+                status: "running",
+                title: null,
+                input: "echo sibling",
+                output: "",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        const parentRuntime = yield* manager.open({
+          threadId: parentThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const childRuntime = yield* manager.open({
+          threadId: childThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const offerAndFence = (event: ProviderAdapter.ProviderAdapterV2Event, label: string) =>
+          Queue.offer(queue, event).pipe(
+            Effect.andThen(
+              Queue.offer(queue, {
+                type: "provider_session.updated",
+                driver: CODEX_DRIVER,
+                providerSession: {
+                  ...parentRuntime.providerSession,
+                  extensionStatuses: [{ key: "fence", text: label }],
+                },
+              }),
+            ),
+            Effect.andThen(
+              Stream.fromQueue(sentinels).pipe(
+                Stream.filter((seen) => seen === label),
+                Stream.runHead,
+              ),
+            ),
+          );
+
+        const startTurn = (
+          runtime: typeof parentRuntime,
+          threadId: ThreadId,
+          runId: typeof parentRunId,
+          providerThread: OrchestrationV2ProviderThread,
+        ) =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn({
+              appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+              threadId,
+              runId,
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+              rootNodeId: idAllocator.derive.rootNode({ runId }),
+              providerThread,
+              message: {
+                createdBy: "agent",
+                creationSource: "server",
+                messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+                text: "Work",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            });
+          });
+
+        // Keep parent busy while child finishes at t=0 so their standalone timers are staggered.
+        yield* startTurn(parentRuntime, parentThreadId, parentRunId, parentProviderThread);
+        yield* startTurn(childRuntime, childThreadId, childRunId, childProviderThread);
+        yield* offerAndFence(makeTerminalEvent(idAllocator, childProviderThread), "child-idle");
+
+        // At t=500, finish parent so releaseIfStillIdle fires at t=1500.
+        yield* TestClock.adjust("500 millis");
+        yield* offerAndFence(makeTerminalEvent(idAllocator, parentProviderThread), "parent-idle");
+
+        // At t=1000, only child's standalone unloadIdleThread fires and defers until t=2000.
+        yield* TestClock.adjust("500 millis");
+        const childDeferred = yield* Queue.take(threadDeferredLogs);
+        assert.equal(childDeferred.providerThreadId, childProviderThread.id);
+        assert.equal(childDeferred.pinnedForMs, 0);
+
+        // At t=1500, parent defers until t=2500 and releaseIfStillIdle enters archiveOnly for child.
+        yield* TestClock.adjust("500 millis");
+        const parentDeferred = yield* Queue.take(threadDeferredLogs);
+        assert.equal(parentDeferred.providerThreadId, parentProviderThread.id);
+        assert.equal(parentDeferred.pinnedForMs, 0);
+        yield* Deferred.await(archiveProbeEntered);
+
+        // Sibling native delta renews session pin while archiveOnly is blocked in the child probe.
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: parentThreadId,
+            providerThreadId: parentProviderThread.id,
+            itemId,
+            chunk: "sibling-tick",
+          },
+          "archive-only-sibling-delta",
+        );
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+        yield* Deferred.succeed(blockArchiveProbe, undefined);
+
+        // Let archiveOnly finish and releaseIfStillIdle re-sleep until t=2500.
+        yield* TestClock.adjust("100 millis");
+        assert.equal(yield* Queue.size(unloads), 0);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // At t=2000, child's own unloadIdleThread still archives it because archiveOnly skipped it.
+        yield* TestClock.adjust("400 millis");
+        assert.equal(yield* Queue.take(unloads), "archive:native-child");
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // At t=2500, idle monitoring continues with a fresh session pin budget.
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* Queue.take(sessionDeferredLogs)).pinnedForMs, 0);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // At t=3500, session pin expires and closes.
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* Queue.take(sessionExpiredLogs)).pinnedForMs, 1_000);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest({
+              state,
+              idleTimeoutMs: 1_000,
+              maxIdlePinMs: 1_000,
+              unloads,
+              hasPendingBackgroundWork: Effect.suspend(() =>
+                Ref.modify(sessionProbeIndex, (n) => [n + 1, n + 1] as const).pipe(
+                  Effect.map((idx) => idx >= 2),
+                ),
+              ),
+              hasPendingBackgroundWorkForThread: (providerThread) =>
+                providerThread.nativeThreadRef?.nativeId === "native-child"
+                  ? Ref.modify(childProbeIndex, (n) => [n + 1, n + 1] as const).pipe(
+                      Effect.flatMap((idx) => {
+                        if (idx === 1) return Effect.succeed(true);
+                        if (idx === 2) {
+                          return Deferred.succeed(archiveProbeEntered, undefined).pipe(
+                            Effect.andThen(Deferred.await(blockArchiveProbe)),
+                            Effect.as(false),
+                          );
+                        }
+                        return Effect.succeed(false);
+                      }),
+                    )
+                  : Effect.succeed(true),
+              onEventPulled: (_openIndex, event) =>
+                event.type === "provider_session.updated" &&
+                (event.providerSession.extensionStatuses?.some((s) => s.key === "fence") ?? false)
+                  ? Queue.offer(
+                      sentinels,
+                      event.providerSession.extensionStatuses!.find((s) => s.key === "fence")!.text,
+                    ).pipe(Effect.asVoid)
+                  : Effect.void,
+            }),
+            captureLogs,
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+);

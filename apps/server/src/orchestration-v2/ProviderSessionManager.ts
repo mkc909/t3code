@@ -1859,13 +1859,12 @@ export const layerWithOptions = (
             }
             pinExpiredForMs = now - pinnedSinceMs;
           }
-          const latestBeforeArchive = (yield* Ref.get(sessions)).get(key);
-          if (
-            latestBeforeArchive?.runtime === probedRuntime &&
-            latestBeforeArchive.busyTurns.size === 0 &&
-            latestBeforeArchive.idleGeneration === input.generation &&
-            latestBeforeArchive.pinActivityGeneration !== observedPinActivityGeneration
-          ) {
+          const hasSessionPinRenewed = (latest: LiveSessionEntry | undefined) =>
+            latest?.runtime === probedRuntime &&
+            latest.busyTurns.size === 0 &&
+            latest.idleGeneration === input.generation &&
+            latest.pinActivityGeneration !== observedPinActivityGeneration;
+          if (hasSessionPinRenewed((yield* Ref.get(sessions)).get(key))) {
             yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
             return yield* releaseIfStillIdle(input);
           }
@@ -1879,9 +1878,18 @@ export const layerWithOptions = (
                 providerThreadId,
                 generation: pending.generation,
                 archiveOnly: true,
+                onlyIfSessionIdle: {
+                  runtime: probedRuntime,
+                  idleGeneration: input.generation,
+                  pinActivityGeneration: observedPinActivityGeneration,
+                },
               }),
             { discard: true },
           );
+          if (hasSessionPinRenewed((yield* Ref.get(sessions)).get(key))) {
+            yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
+            return yield* releaseIfStillIdle(input);
+          }
           // Adapter probes yield; guard runtime, busyTurns, idleGeneration, and pin activity atomically.
           yield* releaseEntry({
             providerSessionId: input.providerSessionId,
@@ -1909,13 +1917,7 @@ export const layerWithOptions = (
               }),
             ),
           );
-          const latestAfterRelease = (yield* Ref.get(sessions)).get(key);
-          if (
-            latestAfterRelease?.runtime === probedRuntime &&
-            latestAfterRelease.busyTurns.size === 0 &&
-            latestAfterRelease.idleGeneration === input.generation &&
-            latestAfterRelease.pinActivityGeneration !== observedPinActivityGeneration
-          ) {
+          if (hasSessionPinRenewed((yield* Ref.get(sessions)).get(key))) {
             yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
             return yield* releaseIfStillIdle(input);
           }
@@ -2491,6 +2493,22 @@ export const layerWithOptions = (
         (effect) => effect.pipe(Effect.orElseSucceed(() => undefined)),
       );
 
+      const matchesSessionIdle = (
+        candidate: LiveSessionEntry,
+        onlyIfSessionIdle:
+          | {
+              readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+              readonly idleGeneration: number;
+              readonly pinActivityGeneration: number;
+            }
+          | undefined,
+      ) =>
+        onlyIfSessionIdle === undefined ||
+        (candidate.runtime === onlyIfSessionIdle.runtime &&
+          candidate.busyTurns.size === 0 &&
+          candidate.idleGeneration === onlyIfSessionIdle.idleGeneration &&
+          candidate.pinActivityGeneration === onlyIfSessionIdle.pinActivityGeneration);
+
       const unloadIdleThread = Effect.fn("ProviderSessionManager.unloadIdleThread")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
@@ -2499,6 +2517,11 @@ export const layerWithOptions = (
           readonly generation: number;
           /** Session release unloads only the threads it would archive, and never waits. */
           readonly archiveOnly?: boolean;
+          readonly onlyIfSessionIdle?: {
+            readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+            readonly idleGeneration: number;
+            readonly pinActivityGeneration: number;
+          };
         }): Effect.fn.Return<void> {
           const outcome = yield* threadAttachment.withLock(
             threadAttachmentKey(input),
@@ -2509,6 +2532,7 @@ export const layerWithOptions = (
               const unloadThread = entry?.exposedRuntime.unloadThread;
               if (
                 entry === undefined ||
+                !matchesSessionIdle(entry, input.onlyIfSessionIdle) ||
                 pending === undefined ||
                 pending.generation !== input.generation ||
                 unloadThread === undefined ||
@@ -2543,6 +2567,7 @@ export const layerWithOptions = (
                       if (
                         latest === undefined ||
                         latest.runtime !== entry.runtime ||
+                        !matchesSessionIdle(latest, input.onlyIfSessionIdle) ||
                         latestPending === undefined ||
                         latestPending.generation !== input.generation ||
                         !latest.attachedThreadIds.has(input.threadId) ||
@@ -2606,6 +2631,7 @@ export const layerWithOptions = (
                   if (
                     latest === undefined ||
                     latest.runtime !== entry.runtime ||
+                    !matchesSessionIdle(latest, input.onlyIfSessionIdle) ||
                     latestPending === undefined ||
                     latestPending.generation !== input.generation ||
                     !latest.attachedThreadIds.has(input.threadId) ||
