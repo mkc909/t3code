@@ -576,4 +576,120 @@ describe("OrchestrationPrelaunchPolicy", () => {
       }
     }),
   );
+
+  it.effect(
+    "emits orchestration-prelaunch-policy.stale warning on denial when onExpired is warn_only",
+    () =>
+      Effect.gen(function* () {
+        const logs: Array<unknown> = [];
+        const logger = Logger.make(({ message }) => {
+          logs.push(message);
+        });
+        const expiresAt = "2026-12-27T00:00:00.000Z";
+        const decisions = [
+          evaluatePrelaunchPolicy({
+            policy: {
+              enabled: true,
+              policyId: "stale-deny-pol",
+              version: "8",
+              expiresAt,
+              onExpired: "warn_only",
+              rules: [
+                {
+                  id: "deny-rule",
+                  effect: "deny",
+                  reason: "Blocked under stale warn_only policy.",
+                  modelPatterns: ["denied-model"],
+                },
+              ],
+            },
+            nowMs,
+            target: { providerInstanceId: seatA, model: "denied-model" },
+          }),
+          evaluatePrelaunchPolicy({
+            policy: {
+              enabled: true,
+              policyId: "stale-deny-pol",
+              version: "8",
+              expiresAt,
+              onExpired: "warn_only",
+              rules: [
+                {
+                  id: "allow-only-rule",
+                  effect: "allow_only",
+                  reason: "Restricted under stale warn_only policy.",
+                  projectIds: [projectAllowed],
+                },
+              ],
+            },
+            nowMs,
+            target: { providerInstanceId: seatA, model: "any-model", projectId: projectOther },
+          }),
+          evaluatePrelaunchPolicy({
+            policy: {
+              enabled: true,
+              policyId: "stale-deny-pol",
+              version: "8",
+              expiresAt,
+              onExpired: "warn_only",
+              rules: [
+                {
+                  id: "bad-expiry-rule",
+                  effect: "deny",
+                  reason: "Bad rule expiry.",
+                  expiresAt: "not-a-timestamp",
+                },
+              ],
+            },
+            nowMs,
+            target: { providerInstanceId: seatA, model: "any-model" },
+          }),
+          evaluatePrelaunchPolicy({
+            policy: {
+              enabled: true,
+              policyId: "stale-deny-pol",
+              version: "8",
+              expiresAt,
+              onExpired: "warn_only",
+              rules: [
+                {
+                  id: "unresolved-driver-rule",
+                  effect: "deny",
+                  reason: "Driver scoped deny.",
+                  drivers: [driverA],
+                },
+              ],
+            },
+            nowMs,
+            target: { providerInstanceId: seatA, model: "any-model" },
+          }),
+        ];
+        for (const decision of decisions) {
+          expect(decision).toMatchObject({
+            allowed: false,
+            kind: "owner_policy_denied",
+            staleWarning: true,
+            policyId: "stale-deny-pol",
+            policyVersion: "8",
+            expiresAt,
+          });
+          yield* logPrelaunchPolicyWarningIfStale(decision, {
+            surface: "unit_test_deny",
+            providerInstanceId: seatA,
+          }).pipe(Effect.provide(Logger.layer([logger])));
+        }
+        expect(logs).toHaveLength(decisions.length);
+        for (const entry of logs) {
+          expect(Array.isArray(entry)).toBe(true);
+          if (Array.isArray(entry)) {
+            expect(entry[0]).toBe("orchestration-prelaunch-policy.stale");
+            expect(entry[1]).toMatchObject({
+              policyId: "stale-deny-pol",
+              policyVersion: "8",
+              expiresAt,
+            });
+          }
+        }
+      }),
+  );
 });

@@ -1926,3 +1926,94 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "re-evaluates prelaunch policy on project-move retry and refuses dispatch to a blocked project",
+  () =>
+    Effect.gen(function* () {
+      const allowedProjectId = ProjectId.make("project:sched-move-allowed");
+      const blockedProjectId = ProjectId.make("project:sched-move-blocked");
+      const threadId = ThreadId.make("thread:sched-move-bound");
+      const seatId = ProviderInstanceId.make("seat-alpha");
+      const sentProjects: Array<ProjectId> = [];
+      let shellProjectId = allowedProjectId;
+      const settingsLayer = ServerSettings.layerTest({
+        providerInstances: {
+          [seatId]: { driver: "codex", enabled: true },
+        },
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "sched-move-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-blocked-project",
+              effect: "deny",
+              reason: "Blocked target project.",
+              projectIds: [blockedProjectId],
+            },
+          ],
+        },
+      });
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed(
+                  threadShell(shellProjectId, {
+                    modelSelection: { instanceId: seatId, model: "allowed-model" },
+                  } as never),
+                ),
+              sendToThread: (input) =>
+                Effect.suspend(() => {
+                  sentProjects.push(input.projectId);
+                  shellProjectId = blockedProjectId;
+                  return Effect.fail(
+                    new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                      projectId: input.projectId,
+                      threadId: input.threadId,
+                    }),
+                  );
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const created = yield* service.upsert({
+          title: "Bound move retry task",
+          prompt: "Run bound move check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId: allowedProjectId,
+          threadId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const run = yield* service.runNow({ id: created.task.id });
+        assert.equal(run.threadId, null);
+        assert.equal(run.task.lastRunStatus, "failed");
+        assert.include(run.task.lastRunError ?? "", "[owner-policy]");
+        assert.include(run.task.lastRunError ?? "", "deny-blocked-project");
+        assert.deepEqual(sentProjects, [allowedProjectId]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

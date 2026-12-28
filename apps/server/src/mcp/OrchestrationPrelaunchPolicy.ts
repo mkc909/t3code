@@ -48,6 +48,8 @@ export interface PrelaunchPolicyRuleDenial {
   readonly kind: "owner_policy_denied";
   readonly policyId?: string | undefined;
   readonly policyVersion?: string | undefined;
+  readonly staleWarning?: true;
+  readonly expiresAt?: string | undefined;
   readonly ruleId: string;
   readonly effect: OrchestrationPrelaunchRuleEffect;
   readonly approvalRef?: string | undefined;
@@ -330,6 +332,12 @@ export function evaluatePrelaunchPolicy(input: {
     }
   }
 
+  const staleMeta = staleWarning
+    ? {
+        staleWarning: true as const,
+        ...(policy.expiresAt === undefined ? {} : { expiresAt: policy.expiresAt }),
+      }
+    : {};
   const candidates = collectModelCandidates(target.model, ...(target.modelAliases ?? []));
   let evaluatedRuleCount = 0;
 
@@ -342,6 +350,7 @@ export function evaluatePrelaunchPolicy(input: {
           allowed: false,
           kind: "owner_policy_denied",
           ...meta,
+          ...staleMeta,
           ruleId: rule.id,
           effect: rule.effect,
           ...(approvalRef === undefined ? {} : { approvalRef }),
@@ -368,6 +377,7 @@ export function evaluatePrelaunchPolicy(input: {
             allowed: false,
             kind: "owner_policy_denied",
             ...meta,
+            ...staleMeta,
             ruleId: rule.id,
             effect: "deny",
             ...(approvalRef === undefined ? {} : { approvalRef }),
@@ -381,6 +391,7 @@ export function evaluatePrelaunchPolicy(input: {
           allowed: false,
           kind: "owner_policy_denied",
           ...meta,
+          ...staleMeta,
           ruleId: rule.id,
           effect: "allow_only",
           ...(approvalRef === undefined ? {} : { approvalRef }),
@@ -400,6 +411,7 @@ export function evaluatePrelaunchPolicy(input: {
           allowed: false,
           kind: "owner_policy_denied",
           ...meta,
+          ...staleMeta,
           ruleId: rule.id,
           effect: "deny",
           ...(approvalRef === undefined ? {} : { approvalRef }),
@@ -414,6 +426,7 @@ export function evaluatePrelaunchPolicy(input: {
         allowed: false,
         kind: "owner_policy_denied",
         ...meta,
+        ...staleMeta,
         ruleId: rule.id,
         effect: "allow_only",
         ...(approvalRef === undefined ? {} : { approvalRef }),
@@ -427,12 +440,7 @@ export function evaluatePrelaunchPolicy(input: {
     active: true,
     evaluatedRuleCount,
     ...meta,
-    ...(staleWarning
-      ? {
-          staleWarning: true,
-          ...(policy.expiresAt === undefined ? {} : { expiresAt: policy.expiresAt }),
-        }
-      : {}),
+    ...staleMeta,
   };
 }
 
@@ -509,7 +517,10 @@ export function logPrelaunchPolicyWarningIfStale(
     readonly projectId?: ProjectId | undefined;
   },
 ): Effect.Effect<void> {
-  if (!decision.allowed || decision.staleWarning !== true) {
+  if (
+    (!decision.allowed && decision.kind === "owner_policy_stale") ||
+    decision.staleWarning !== true
+  ) {
     return Effect.void;
   }
   return Effect.logWarning("orchestration-prelaunch-policy.stale", {

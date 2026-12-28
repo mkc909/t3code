@@ -665,6 +665,7 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       id: Schema.String,
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
+      aliases: Schema.optional(Schema.Array(Schema.String)),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
     }),
   ),

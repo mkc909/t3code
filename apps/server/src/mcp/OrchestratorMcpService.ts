@@ -360,7 +360,9 @@ function listCapabilityModels(input: {
     ...providerText.split(/[^\p{L}\p{N}]+/u),
   ]);
   const modelText = (model: ServerProviderModel) =>
-    `${model.slug} ${model.name} ${model.subProvider ?? ""}`.toLowerCase();
+    [model.slug, model.name, model.subProvider ?? "", ...(model.aliases ?? [])]
+      .join(" ")
+      .toLowerCase();
   // Part of a provider word ("agent" in "claudeAgent") names the provider unless a model matches it.
   const modelTerms = input.searchTerms.filter(
     (term) =>
@@ -1769,6 +1771,7 @@ const make = Effect.gen(function* () {
       ];
       let enabledHealthyCount = 0;
       let firstPolicyDenial: PrelaunchPolicyDenial | undefined;
+      let firstPolicyDenialProviderId: (typeof orderedCandidates)[number]["instanceId"] | undefined;
       for (const candidate of orderedCandidates) {
         const enabledForProject =
           input.skipProjectEnablementFilter === true ||
@@ -1790,7 +1793,10 @@ const make = Effect.gen(function* () {
             },
           });
           if (!seatDecision.allowed) {
-            firstPolicyDenial ??= seatDecision;
+            if (firstPolicyDenial === undefined) {
+              firstPolicyDenial = seatDecision;
+              firstPolicyDenialProviderId = candidate.instanceId;
+            }
             continue;
           }
           const requestedModel = input.target?.model;
@@ -1813,7 +1819,10 @@ const make = Effect.gen(function* () {
               },
             });
             if (!modelDecision.allowed) {
-              firstPolicyDenial ??= modelDecision;
+              if (firstPolicyDenial === undefined) {
+                firstPolicyDenial = modelDecision;
+                firstPolicyDenialProviderId = candidate.instanceId;
+              }
               continue;
             }
           } else if (candidate.instanceId === input.parent.thread.modelSelection.instanceId) {
@@ -1834,7 +1843,10 @@ const make = Effect.gen(function* () {
               },
             });
             if (!modelDecision.allowed) {
-              firstPolicyDenial ??= modelDecision;
+              if (firstPolicyDenial === undefined) {
+                firstPolicyDenial = modelDecision;
+                firstPolicyDenialProviderId = candidate.instanceId;
+              }
               continue;
             }
           } else if (candidate.models.length > 0) {
@@ -1863,7 +1875,10 @@ const make = Effect.gen(function* () {
               firstDeniedModel ??= modelDecision;
             }
             if (!allowedModelFound && firstDeniedModel !== undefined) {
-              firstPolicyDenial ??= firstDeniedModel;
+              if (firstPolicyDenial === undefined) {
+                firstPolicyDenial = firstDeniedModel;
+                firstPolicyDenialProviderId = candidate.instanceId;
+              }
               continue;
             }
           }
@@ -1873,6 +1888,12 @@ const make = Effect.gen(function* () {
       }
       if (instanceId === undefined) {
         if (enabledHealthyCount > 0 && firstPolicyDenial !== undefined) {
+          yield* logPrelaunchPolicyWarningIfStale(firstPolicyDenial, {
+            surface: "resolve_target",
+            providerInstanceId: firstPolicyDenialProviderId,
+            model: input.target?.model,
+            projectId: input.parent.thread.projectId,
+          });
           return yield* prelaunchPolicyFailure(firstPolicyDenial);
         }
         return yield* failure(
@@ -1946,6 +1967,11 @@ const make = Effect.gen(function* () {
         firstModelDenial ??= modelDecision;
       }
       if (fallbackModel === undefined && firstModelDenial !== undefined) {
+        yield* logPrelaunchPolicyWarningIfStale(firstModelDenial, {
+          surface: "resolve_target",
+          providerInstanceId: provider.instanceId,
+          projectId: input.parent.thread.projectId,
+        });
         return yield* prelaunchPolicyFailure(firstModelDenial);
       }
     }
@@ -2017,15 +2043,15 @@ const make = Effect.gen(function* () {
           projectId: input.parent.thread.projectId,
         },
       });
-      if (!decision.allowed) {
-        return yield* prelaunchPolicyFailure(decision);
-      }
       yield* logPrelaunchPolicyWarningIfStale(decision, {
         surface: "resolve_target",
         providerInstanceId: provider.instanceId,
         model,
         projectId: input.parent.thread.projectId,
       });
+      if (!decision.allowed) {
+        return yield* prelaunchPolicyFailure(decision);
+      }
     }
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -2731,15 +2757,15 @@ const make = Effect.gen(function* () {
           projectId,
         },
       });
-      if (!decision.allowed) {
-        return yield* prelaunchPolicyFailure(decision);
-      }
       yield* logPrelaunchPolicyWarningIfStale(decision, {
         surface: "schedule_task",
         providerInstanceId: modelSelection.instanceId,
         model: modelSelection.model,
         projectId,
       });
+      if (!decision.allowed) {
+        return yield* prelaunchPolicyFailure(decision);
+      }
       const { task } = yield* scheduledTasks
         .upsert(upsertInput)
         .pipe(
@@ -3155,6 +3181,9 @@ const make = Effect.gen(function* () {
               ...(model.name.toLowerCase() === model.slug.toLowerCase()
                 ? {}
                 : { label: model.name }),
+              ...(model.aliases === undefined || model.aliases.length === 0
+                ? {}
+                : { aliases: [...model.aliases] }),
               ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
             };
           }),
@@ -3765,15 +3794,15 @@ const make = Effect.gen(function* () {
                       projectId: parent.thread.projectId,
                     },
                   });
-                  if (!decision.allowed) {
-                    return yield* prelaunchPolicyFailure(decision);
-                  }
                   yield* logPrelaunchPolicyWarningIfStale(decision, {
                     surface: "create_threads",
                     providerInstanceId: resolvedModelSelection.instanceId,
                     model: resolvedModelSelection.model,
                     projectId: parent.thread.projectId,
                   });
+                  if (!decision.allowed) {
+                    return yield* prelaunchPolicyFailure(decision);
+                  }
                 }
                 const currentParent = (yield* loadThreadRecords(scope.thread.threadId, [])).thread;
                 const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);

@@ -275,15 +275,15 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             projectId: thread.projectId,
           },
         });
-        if (!decision.allowed) {
-          return yield* prelaunchPolicyFailure(decision);
-        }
         yield* logPrelaunchPolicyWarningIfStale(decision, {
           surface: "t3_thread_configure",
           providerInstanceId: modelSelection.instanceId,
           model: modelSelection.model,
           projectId: thread.projectId,
         });
+        if (!decision.allowed) {
+          return yield* prelaunchPolicyFailure(decision);
+        }
         yield* refuseAgentModePick({
           callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
           picked: modelSelection.options,

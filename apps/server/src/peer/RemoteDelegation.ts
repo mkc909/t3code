@@ -387,6 +387,45 @@ const make = Effect.gen(function* () {
         ),
       );
       if (settings.orchestrationPrelaunchPolicy.enabled) {
+        type RemoteModel = OrchestratorMcpCapabilitiesResult["providers"][number]["models"][number];
+        const mergeRemoteModels = (
+          existing: ReadonlyArray<RemoteModel>,
+          incoming: ReadonlyArray<RemoteModel>,
+        ): Array<RemoteModel> => {
+          const byId = new Map<string, RemoteModel>();
+          const mergeOne = (entry: RemoteModel) => {
+            const prev = byId.get(entry.id);
+            if (prev === undefined) {
+              byId.set(entry.id, entry);
+              return;
+            }
+            const mergedAliases = [...new Set([...(prev.aliases ?? []), ...(entry.aliases ?? [])])];
+            byId.set(entry.id, {
+              ...prev,
+              ...(prev.label === undefined && entry.label !== undefined
+                ? { label: entry.label }
+                : {}),
+              ...(mergedAliases.length === 0 ? {} : { aliases: mergedAliases }),
+            });
+          };
+          for (const entry of existing) mergeOne(entry);
+          for (const entry of incoming) mergeOne(entry);
+          return [...byId.values()];
+        };
+        const matchesRemoteModel = (entry: RemoteModel, candidate: string) => {
+          const lower = candidate.toLowerCase();
+          return (
+            entry.id.toLowerCase() === lower ||
+            (entry.aliases?.some((alias) => alias.toLowerCase() === lower) ?? false)
+          );
+        };
+        const hasAntigravityPrefixBase = (
+          models: ReadonlyArray<RemoteModel>,
+          candidate: string,
+        ) => {
+          const lower = candidate.toLowerCase();
+          return models.some((entry) => lower.startsWith(`${entry.id.toLowerCase()}-`));
+        };
         const remoteProviders =
           resolvedRemote?.remoteProviders ??
           (yield* forwarding
@@ -405,19 +444,54 @@ const make = Effect.gen(function* () {
           remoteProvider?.driverKind ??
           target.driverKind ??
           resolveProviderDriverKind(localProvider, settings, instanceId);
-        const modelAliases =
-          remoteProvider !== undefined
-            ? collectProviderModelAliases({
-                provider: {
-                  driver: remoteProvider.driverKind,
-                  models: remoteProvider.models.map((entry) => ({
-                    slug: entry.id,
-                    name: entry.label ?? entry.id,
-                  })),
-                },
-                model,
-              })
-            : collectProviderModelAliases({ provider: localProvider, model });
+        let modelAliases: ReadonlyArray<string>;
+        if (remoteProvider !== undefined) {
+          let mergedModels = mergeRemoteModels([], remoteProvider.models);
+          const omitted = (remoteProvider.omittedModels ?? 0) > 0;
+          const fetchSearch = (search: string) =>
+            forwarding
+              .call(scope, RemoteCapabilitiesTool, target.environmentId, { search })
+              .pipe(
+                Effect.map(
+                  (capabilities) =>
+                    capabilities.providers.find(
+                      (provider) => provider.providerInstanceId === instanceId,
+                    )?.models ?? [],
+                ),
+              );
+          if (omitted || !mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
+            mergedModels = mergeRemoteModels(mergedModels, yield* fetchSearch(model));
+          }
+          if (
+            remoteProvider.driverKind === "antigravity" &&
+            model.includes("-") &&
+            !hasAntigravityPrefixBase(mergedModels, model) &&
+            (omitted || remoteProvider.models.length > 0)
+          ) {
+            let prefix = model;
+            while (prefix.includes("-")) {
+              prefix = prefix.slice(0, prefix.lastIndexOf("-")).trim();
+              if (prefix.length === 0) break;
+              mergedModels = mergeRemoteModels(mergedModels, yield* fetchSearch(prefix));
+              if (hasAntigravityPrefixBase(mergedModels, model)) break;
+            }
+          }
+          modelAliases = collectProviderModelAliases({
+            provider: {
+              driver: remoteProvider.driverKind,
+              models: mergedModels.map((entry) => ({
+                slug: entry.id,
+                name: entry.label ?? entry.id,
+                ...(entry.aliases === undefined || entry.aliases.length === 0
+                  ? {}
+                  : { aliases: entry.aliases }),
+              })),
+            },
+            model,
+          });
+        } else {
+          modelAliases = collectProviderModelAliases({ provider: localProvider, model });
+        }
         const decision = evaluatePrelaunchPolicy({
           policy: settings.orchestrationPrelaunchPolicy,
           nowMs: DateTime.toEpochMillis(yield* DateTime.now),
@@ -430,15 +504,15 @@ const make = Effect.gen(function* () {
             projectId: parent.thread.projectId,
           },
         });
-        if (!decision.allowed) {
-          return yield* prelaunchPolicyFailure(decision);
-        }
         yield* logPrelaunchPolicyWarningIfStale(decision, {
           surface: "remote_delegation",
           providerInstanceId: instanceId,
           model,
           projectId: parent.thread.projectId,
         });
+        if (!decision.allowed) {
+          return yield* prelaunchPolicyFailure(decision);
+        }
       }
       const launched = yield* forwarding.call(
         scope,

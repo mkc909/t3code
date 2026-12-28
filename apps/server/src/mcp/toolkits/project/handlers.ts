@@ -306,7 +306,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           ? false
           : (yield* context.threads.hasReceipt(messageCommandId)) ||
             (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
-              Effect.map(({ runs }) => runs.length > 0),
+              Effect.map(({ runs }) => runs.some((run) => run.userMessageId === messageId)),
               Effect.mapError(unavailable),
             ));
         const startsNewRun = replaying && hasInitialMessage && !alreadyHasMessageRun;
@@ -505,15 +505,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 projectId,
               },
             });
-            if (!decision.allowed) {
-              return yield* prelaunchPolicyFailure(decision);
-            }
             yield* logPrelaunchPolicyWarningIfStale(decision, {
               surface: "t3_thread_launch",
               providerInstanceId: modelSelection.instanceId,
               model: modelSelection.model,
               projectId,
             });
+            if (!decision.allowed) {
+              return yield* prelaunchPolicyFailure(decision);
+            }
           }
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,

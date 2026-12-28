@@ -234,8 +234,8 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread) => {
-  return servePeer(box, boxToolkitLayer(thread));
+const serveBox = (thread: BoxThread, providers: ReadonlyArray<ServerProvider> = [boxClaude]) => {
+  return servePeer(box, boxToolkitLayer(thread, providers));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -243,7 +243,10 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread) => {
+const boxToolkitLayer = (
+  thread: BoxThread,
+  providers: ReadonlyArray<ServerProvider> = [boxClaude],
+) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -598,12 +601,12 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([boxClaude]),
+        getProviders: Effect.succeed(providers),
       }),
     ),
     Layer.provide(
       Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed([boxClaude.instanceId]),
+        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
       }),
     ),
     Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -2955,6 +2958,146 @@ it.effect(
         expect(peerDenied.isError, JSON.stringify(peerDenied)).toBe(true);
         expect(JSON.stringify(peerDenied.content)).toContain("capability_denied");
         expect(JSON.stringify(peerDenied.content)).toContain("box-review-only");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation blocks advertised aliases, omitted catalog models, and omitted antigravity base families",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const antigravityBoxProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-box"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            ...Array.from({ length: 8 }, (_, index) => ({
+              slug: `listed-model-${index}`,
+              name: `Listed ${index}`,
+              isCustom: false,
+              capabilities: null,
+            })),
+            {
+              slug: "alias-canonical",
+              name: "Alias Canonical",
+              aliases: ["legacy-alias-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "base-family",
+              name: "Base Family",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "base-family-high",
+              name: "Base Family High",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [antigravityBoxProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // Rule targets the advertised alias of an omitted (>8-model capped) remote model.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-alias-omitted-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-remote-alias",
+                effect: "deny",
+                reason: "Remote alias blocked.",
+                modelPatterns: ["legacy-alias-name"],
+              },
+              {
+                id: "deny-remote-base-family",
+                effect: "deny",
+                reason: "Remote base family blocked.",
+                modelPatterns: ["base-family"],
+              },
+            ],
+          },
+        });
+
+        const aliasDenied = yield* a.call("delegate_task", {
+          task: "Blocked via omitted alias.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "alias-canonical",
+          },
+        });
+        expect(aliasDenied.isError).toBe(true);
+        expect(JSON.stringify(aliasDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(aliasDenied.content)).toContain("deny-remote-alias");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        const omittedIdDenied = yield* a.call("delegate_task", {
+          task: "Blocked via omitted antigravity base family.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "base-family-high",
+          },
+        });
+        expect(omittedIdDenied.isError).toBe(true);
+        expect(JSON.stringify(omittedIdDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(omittedIdDenied.content)).toContain("deny-remote-base-family");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // Also match when caller requests the omitted alias directly and rule targets canonical slug.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-canonical-from-alias-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-canonical-slug",
+                effect: "deny",
+                reason: "Canonical slug blocked.",
+                modelPatterns: ["alias-canonical"],
+              },
+            ],
+          },
+        });
+        const canonicalDenied = yield* a.call("delegate_task", {
+          task: "Blocked via canonical slug from alias.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: antigravityBoxProvider.instanceId,
+            model: "legacy-alias-name",
+          },
+        });
+        expect(canonicalDenied.isError).toBe(true);
+        expect(JSON.stringify(canonicalDenied.content)).toContain("capability_denied");
+        expect(JSON.stringify(canonicalDenied.content)).toContain("deny-canonical-slug");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

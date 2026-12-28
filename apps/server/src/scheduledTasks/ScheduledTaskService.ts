@@ -572,17 +572,17 @@ export const layer = Layer.effect(
             projectId: input.projectId,
           },
         });
-        if (!decision.allowed) {
-          return yield* taskError(formatPrelaunchPolicyDenial(decision), {
-            taskId: input.taskId,
-          });
-        }
         yield* logPrelaunchPolicyWarningIfStale(decision, {
           surface: "scheduled_task_run",
           providerInstanceId: input.modelSelection.instanceId,
           model: input.modelSelection.model,
           projectId: input.projectId,
         });
+        if (!decision.allowed) {
+          return yield* taskError(formatPrelaunchPolicyDenial(decision), {
+            taskId: input.taskId,
+          });
+        }
       },
     );
     const serviceScope = yield* Effect.scope;
@@ -1311,40 +1311,71 @@ export const layer = Layer.effect(
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
+        // Re-check live shell and prelaunch policy on both the initial attempt and
+        // every project-move retry so a moved thread cannot bypass policy rules.
         const sendBound = (
           threadId: ThreadId,
           projectId: ProjectId,
           retries: number,
-        ): ReturnType<typeof threadManagement.sendToThread> =>
-          threadManagement
-            .sendToThread({
-              projectId,
-              commandId,
-              threadId,
-              messageId,
-              scheduledTaskId: active.id,
-              text: prompt,
-              attachments: [],
-              mode: "queue",
-              ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
-              createdBy: active.createdBy,
-              creationSource: active.creationSource,
-            })
-            .pipe(
-              Effect.catchTags({
-                ThreadManagementThreadNotFoundError: (error) =>
-                  retries === 0
-                    ? Effect.fail(error)
-                    : threadManagement.getThreadShell(threadId).pipe(
-                        Effect.orElseSucceed(() => null),
-                        Effect.flatMap((shell) =>
-                          shell === null || shell.projectId === projectId
-                            ? Effect.fail(error)
-                            : sendBound(threadId, shell.projectId, retries - 1),
-                        ),
-                      ),
+        ): Effect.Effect<
+          Effect.Success<ReturnType<typeof threadManagement.sendToThread>>,
+          Effect.Error<ReturnType<typeof threadManagement.sendToThread>> | ScheduledTaskError
+        > =>
+          serverSettings.getSettings.pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not read server settings for scheduled task prelaunch policy.", {
+                taskId: active.id,
+                cause,
               }),
-            );
+            ),
+            Effect.flatMap((settings) => {
+              const dispatch = (targetProjectId: ProjectId) =>
+                threadManagement
+                  .sendToThread({
+                    projectId: targetProjectId,
+                    commandId,
+                    threadId,
+                    messageId,
+                    scheduledTaskId: active.id,
+                    text: prompt,
+                    attachments: [],
+                    mode: "queue",
+                    ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+                    createdBy: active.createdBy,
+                    creationSource: active.creationSource,
+                  })
+                  .pipe(
+                    Effect.catchTags({
+                      ThreadManagementThreadNotFoundError: (error) =>
+                        retries === 0
+                          ? Effect.fail(error)
+                          : threadManagement.getThreadShell(threadId).pipe(
+                              Effect.orElseSucceed(() => null),
+                              Effect.flatMap((shell) =>
+                                shell === null || shell.projectId === targetProjectId
+                                  ? Effect.fail(error)
+                                  : sendBound(threadId, shell.projectId, retries - 1),
+                              ),
+                            ),
+                    }),
+                  );
+              if (!settings.orchestrationPrelaunchPolicy.enabled) {
+                return dispatch(projectId);
+              }
+              return threadManagement.getThreadShell(threadId).pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.flatMap((shell) => {
+                  const targetProjectId = shell?.projectId ?? projectId;
+                  const modelSelection = shell?.modelSelection ?? active.modelSelection;
+                  return checkPrelaunchPolicy({
+                    taskId: active.id,
+                    projectId: targetProjectId,
+                    modelSelection,
+                  }).pipe(Effect.andThen(dispatch(targetProjectId)));
+                }),
+              );
+            }),
+          );
 
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
         const result =
@@ -1382,38 +1413,8 @@ export const layer = Layer.effect(
                 ),
               )
             : yield* Effect.exit(
-                // The stored selection only seeds fresh threads. When policy is enabled,
-                // read the live thread shell so model switches cannot bypass policy.
-                serverSettings.getSettings.pipe(
-                  Effect.mapError((cause) =>
-                    taskError(
-                      "Could not read server settings for scheduled task prelaunch policy.",
-                      { taskId: active.id, cause },
-                    ),
-                  ),
-                  Effect.flatMap((settings) => {
-                    const boundThreadId = ThreadId.make(active.threadId!);
-                    if (!settings.orchestrationPrelaunchPolicy.enabled) {
-                      return sendBound(boundThreadId, active.projectId, 2).pipe(
-                        Effect.as(boundThreadId),
-                      );
-                    }
-                    return threadManagement.getThreadShell(boundThreadId).pipe(
-                      Effect.orElseSucceed(() => null),
-                      Effect.flatMap((shell) => {
-                        const projectId = shell?.projectId ?? active.projectId;
-                        const modelSelection = shell?.modelSelection ?? active.modelSelection;
-                        return checkPrelaunchPolicy({
-                          taskId: active.id,
-                          projectId,
-                          modelSelection,
-                        }).pipe(
-                          Effect.andThen(sendBound(boundThreadId, projectId, 2)),
-                          Effect.as(boundThreadId),
-                        );
-                      }),
-                    );
-                  }),
+                sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
+                  Effect.as(ThreadId.make(active.threadId)),
                 ),
               );
 

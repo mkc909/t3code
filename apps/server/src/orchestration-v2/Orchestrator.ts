@@ -229,6 +229,14 @@ import {
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  formatPrelaunchPolicyDenial,
+  logPrelaunchPolicyWarningIfStale,
+  resolveProviderDriverKind,
+} from "../mcp/OrchestrationPrelaunchPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -1708,8 +1716,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
+  const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const evaluateScheduledRunPrelaunchPolicy = Effect.fn(
+    "Orchestrator.evaluateScheduledRunPrelaunchPolicy",
+  )(function* (input: {
+    readonly settings: Effect.Success<typeof serverSettings.getSettings>;
+    readonly nowMs: number;
+    readonly projectId: ProjectId;
+    readonly modelSelection: ModelSelection;
+    readonly surface: string;
+  }) {
+    const providers = Option.isSome(providerRegistryOption)
+      ? yield* providerRegistryOption.value.getProviders
+      : [];
+    const provider = providers.find(
+      (candidate) => candidate.instanceId === input.modelSelection.instanceId,
+    );
+    const decision = evaluatePrelaunchPolicy({
+      policy: input.settings.orchestrationPrelaunchPolicy,
+      nowMs: input.nowMs,
+      target: {
+        driverKind: resolveProviderDriverKind(
+          provider,
+          input.settings,
+          input.modelSelection.instanceId,
+        ),
+        providerInstanceId: input.modelSelection.instanceId,
+        model: input.modelSelection.model,
+        modelAliases: collectProviderModelAliases({
+          provider,
+          model: input.modelSelection.model,
+        }),
+        projectId: input.projectId,
+      },
+    });
+    yield* logPrelaunchPolicyWarningIfStale(decision, {
+      surface: input.surface,
+      providerInstanceId: input.modelSelection.instanceId,
+      model: input.modelSelection.model,
+      projectId: input.projectId,
+    });
+    return decision;
+  });
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -2730,14 +2780,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projectOverride !== undefined
           ? !projectOverride
           : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
+      const scheduledPrelaunchDenial =
+        queuedMessage?.scheduledTaskId !== undefined &&
+        settings.orchestrationPrelaunchPolicy.enabled
+          ? yield* evaluateScheduledRunPrelaunchPolicy({
+              settings,
+              nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+              projectId: projection.thread.projectId,
+              modelSelection,
+              surface: "scheduled_task_queue_start",
+            }).pipe(Effect.map((decision) => (decision.allowed ? undefined : decision)))
+          : undefined;
+      const blockedByPrelaunchPolicy = scheduledPrelaunchDenial !== undefined;
+      if (scheduledPrelaunchDenial !== undefined) {
+        yield* Effect.logWarning("orchestration-prelaunch-policy.scheduled-queue-held", {
+          threadId,
+          runId: queuedRun.id,
+          scheduledTaskId: queuedMessage?.scheduledTaskId,
+          providerInstanceId: modelSelection.instanceId,
+          model: modelSelection.model,
+          projectId: projection.thread.projectId,
+          reason: formatPrelaunchPolicyDenial(scheduledPrelaunchDenial),
+        });
+      }
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
-      if (worktreeMissing || instanceDisabledForProject || providerFailed) {
+      if (
+        worktreeMissing ||
+        instanceDisabledForProject ||
+        blockedByPrelaunchPolicy ||
+        providerFailed
+      ) {
         // A buffered wake prompts nothing: it replays output the CLI already produced.
         const wakes =
-          worktreeMissing || instanceDisabledForProject
+          worktreeMissing || instanceDisabledForProject || blockedByPrelaunchPolicy
             ? []
             : queuedRunsInDeliveryOrder(projection).filter((run) => {
                 const message = projection.messages.find(
@@ -8262,6 +8340,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = queueTailModelSelection(projection);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+    if (command.scheduledTaskId !== undefined && startsOrQueuesRun && !shouldQueue) {
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      if (settings.orchestrationPrelaunchPolicy.enabled) {
+        const decision = yield* evaluateScheduledRunPrelaunchPolicy({
+          settings,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          projectId: projection.thread.projectId,
+          modelSelection,
+          surface: "scheduled_task_dispatch",
+        });
+        if (!decision.allowed) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: formatPrelaunchPolicyDenial(decision),
+          });
+        }
+      }
+    }
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);

@@ -40,6 +40,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -6246,6 +6247,157 @@ describe("OrchestratorMcpService provider resolution", () => {
               mode: "async",
             });
             assert.equal(dispatched.length, 1);
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
+        }),
+    );
+
+    it.effect(
+      "emits model aliases in capabilities, matches alias searches, and logs stale warning on warn_only denial",
+      () =>
+        Effect.gen(function* () {
+          const aliasedSeat = ProviderInstanceId.make("seat-aliased");
+          const expiresAt = "1969-12-31T00:00:00.000Z";
+          const logs: Array<unknown> = [];
+          const logger = Logger.make(({ message }) => {
+            logs.push(message);
+          });
+          const baseProvider = providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            model: "gpt-5.4",
+          });
+          const aliasedProvider: ServerProvider = {
+            ...baseProvider,
+            instanceId: aliasedSeat,
+            models: [
+              {
+                slug: "model-canonical",
+                name: "Model Canonical",
+                aliases: ["model-legacy-alias"],
+                isCustom: false,
+                capabilities: null,
+              },
+              {
+                slug: "model-no-alias",
+                name: "Model No Alias",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          };
+          const providers = [baseProvider, aliasedProvider];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadShell: () => Effect.succeed(null),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [codexInstanceId]: { driver: codexDriver, enabled: true },
+                [aliasedSeat]: { driver: codexDriver, enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "stale-mcp-deny-pol",
+                version: "4",
+                expiresAt,
+                onExpired: "warn_only",
+                rules: [
+                  {
+                    id: "deny-aliased-model",
+                    effect: "deny",
+                    reason: "Blocked under stale warn_only policy.",
+                    modelPatterns: ["model-legacy-alias"],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            // Search by alias matches canonical model even when policy omits it from catalog or allows it.
+            const caps = yield* service.capabilities(scope, { search: "model-legacy-alias" });
+            const deniedProvider = caps.providers.find(
+              (provider) => provider.providerInstanceId === aliasedSeat,
+            )!;
+            assert.deepEqual(deniedProvider.models, []);
+
+            // With policy disabled, capabilities emits aliases only when present.
+            const settings = yield* ServerSettings.ServerSettingsService;
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: false,
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            });
+            const unfiltered = yield* service.capabilities(scope, { search: "model-legacy-alias" });
+            const found = unfiltered.providers.find(
+              (provider) => provider.providerInstanceId === aliasedSeat,
+            )!;
+            assert.deepEqual(
+              found.models.map((model) => ({ id: model.id, aliases: model.aliases })),
+              [{ id: "model-canonical", aliases: ["model-legacy-alias"] }],
+            );
+            const all = yield* service.capabilities(scope, {});
+            const noAlias = all.providers
+              .find((provider) => provider.providerInstanceId === aliasedSeat)!
+              .models.find((model) => model.id === "model-no-alias")!;
+            assert.isUndefined(noAlias.aliases);
+
+            // Expired warn_only policy that DENIES delegateTask still emits stale warning.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "stale-mcp-deny-pol",
+                version: "4",
+                expiresAt,
+                onExpired: "warn_only",
+                rules: [
+                  {
+                    id: "deny-aliased-model",
+                    effect: "deny",
+                    reason: "Blocked under stale warn_only policy.",
+                    modelPatterns: ["model-legacy-alias"],
+                  },
+                ],
+              },
+            });
+            logs.length = 0;
+            const err = yield* service
+              .delegateTask(scope, {
+                task: "Should fail and warn",
+                target: { providerInstanceId: aliasedSeat, model: "model-canonical" },
+                mode: "async",
+              })
+              .pipe(Effect.flip, Effect.provide(Logger.layer([logger])));
+            assert.equal(err.code, "capability_denied");
+            const staleLogs = logs.filter(
+              (entry) =>
+                Array.isArray(entry) && entry[0] === "orchestration-prelaunch-policy.stale",
+            );
+            assert.isAtLeast(staleLogs.length, 1);
+            assert.deepEqual((staleLogs[0] as ReadonlyArray<unknown>)[1], {
+              policyId: "stale-mcp-deny-pol",
+              policyVersion: "4",
+              expiresAt,
+              surface: "resolve_target",
+              providerInstanceId: aliasedSeat,
+              model: "model-canonical",
+              projectId,
+            });
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(layerDeps))));
         }),
     );

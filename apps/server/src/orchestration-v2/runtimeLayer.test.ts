@@ -14823,3 +14823,195 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+const scheduledPrelaunchPolicyProjectId = ProjectId.make("project:scheduled-prelaunch-policy");
+
+const layerScheduledPrelaunchPolicyTest = Layer.mergeAll(
+  RuntimeLayer.layer,
+  RuntimeLayer.layerEventSink,
+  ProjectStore.layer,
+  ProjectionStore.layer,
+  EffectOutbox.layer,
+  ThreadCommandExecutor.layer,
+).pipe(
+  Layer.provide(McpSessionRegistryTestkit.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(layerServerConfig),
+  Layer.provide(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [modelSelection.instanceId]: { driver: "codex", enabled: true },
+      },
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "orch-sched-pol",
+        version: "1",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "deny-blocked-model",
+            effect: "deny",
+            reason: "Model blocked by owner policy.",
+            modelPatterns: ["blocked-model"],
+          },
+        ],
+      },
+    }),
+  ),
+  Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerGitWorkflowTest),
+  Layer.provide(layerProjectServiceTest),
+  Layer.provide(layerPlatformTest),
+);
+
+it.layer(layerScheduledPrelaunchPolicyTest)(
+  "scheduled run prelaunch policy enforcement in Orchestrator",
+  (it) => {
+    it.effect(
+      "holds a queued bound scheduled run when the thread switches to a policy-blocked model",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const events = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const threadId = ThreadId.make("scheduled-policy-queued-hold-thread");
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Scheduled queued policy hold",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "First active turn",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:queued-scheduled`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued-scheduled`),
+            scheduledTaskId: ScheduledTaskId.make(`${threadId}:task`),
+            text: "Scheduled run waiting on active turn",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const activeRun = before.runs.find((run) => run.status !== "queued")!;
+          const queuedRun = before.runs.find((run) => run.status === "queued")!;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:model-switched`),
+                type: "thread.model-selection-updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...before.thread,
+                  modelSelection: blockedModelSelection,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make(`${threadId}:active-completed`),
+                type: "run.updated",
+                threadId,
+                runId: activeRun.id,
+                occurredAt: now,
+                payload: { ...activeRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${threadId}:resume`),
+            threadId,
+          });
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const afterQueued = after.runs.find((run) => run.id === queuedRun.id);
+          assert.equal(afterQueued?.status, "queued");
+          assert.isTrue(afterQueued?.queueHeld);
+          const queuedEffects = yield* outbox.listByCommandId(
+            CommandId.make(`command:system:start-queued:${queuedRun.id}`),
+          );
+          assert.equal(
+            queuedEffects.filter((effect) => effect.request.type === "provider-turn.start").length,
+            0,
+          );
+        }),
+    );
+
+    it.effect("rejects immediate scheduled message.dispatch against a policy-blocked model", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("scheduled-policy-immediate-deny-thread");
+        const blockedModelSelection = {
+          instanceId: modelSelection.instanceId,
+          model: "blocked-model",
+        } satisfies ModelSelection;
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: scheduledPrelaunchPolicyProjectId,
+          title: "Scheduled immediate policy deny",
+          modelSelection: blockedModelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+
+        const failure = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:immediate-scheduled`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:immediate-scheduled`),
+            scheduledTaskId: ScheduledTaskId.make(`${threadId}:task`),
+            text: "Should be denied before start",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(failure._tag, "OrchestratorDispatchError");
+        assert.include(String(failure.cause), "[owner-policy]");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(after.runs, 0);
+      }),
+    );
+  },
+);
