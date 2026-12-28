@@ -5308,6 +5308,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               type: "command_output.delta",
               driver: CODEX_PROVIDER,
               threadId: context.projectionThreadId,
+              providerThreadId: context.providerThread.id,
               itemId: idAllocator.derive.turnItemFromProviderItem({
                 driver: CODEX_PROVIDER,
                 nativeItemId: payload.itemId,

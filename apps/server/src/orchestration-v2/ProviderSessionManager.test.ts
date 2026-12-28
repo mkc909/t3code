@@ -7186,3 +7186,423 @@ it.effect(
       );
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 guards unexpired and expired session release probes against mid-probe command_output.delta",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const probeIndex = yield* Ref.make(0);
+      const blockFirstProbe = yield* Deferred.make<void>();
+      const firstProbeEntered = yield* Deferred.make<void>();
+      const blockExpiryProbe = yield* Deferred.make<void>();
+      const expiryProbeEntered = yield* Deferred.make<void>();
+      const sentinels = yield* Queue.unbounded<string>();
+      const deferredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const expiredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const unloads = yield* Queue.unbounded<string>();
+      const captureLogs = Logger.layer([
+        Logger.make(({ message }) => {
+          if (!Array.isArray(message)) return;
+          const payload =
+            typeof message[1] === "object" && message[1] !== null
+              ? (message[1] as Record<string, unknown>)
+              : {};
+          if (message[0] === "orchestration-v2.driver-session.idle-release-deferred") {
+            Queue.offerUnsafe(deferredLogs, payload);
+          } else if (message[0] === "orchestration-v2.driver-session.idle-release-pin-expired") {
+            Queue.offerUnsafe(expiredLogs, payload);
+          }
+        }),
+      ]);
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const { idAllocator, now, providerSessionId, runtime, threads } =
+          yield* setupMultiThreadPinScenario({
+            fixture: "psm-session-probe-delta",
+            threadNames: ["a"],
+          });
+        const [threadA] = threads;
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const itemId = TurnItemId.make("turn-item:session-probe-delta");
+        const runId = idAllocator.derive.run({ threadId: threadA!.threadId, ordinal: 1 });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: threadA!.threadId }),
+              type: "turn-item.updated",
+              threadId: threadA!.threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: itemId,
+                threadId: threadA!.threadId,
+                runId,
+                nodeId: idAllocator.derive.rootNode({ runId }),
+                providerThreadId: threadA!.providerThread.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "command_execution",
+                status: "running",
+                title: null,
+                input: "echo probe",
+                output: "",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        const offerAndFence = (event: ProviderAdapter.ProviderAdapterV2Event, label: string) =>
+          Queue.offer(queue, event).pipe(
+            Effect.andThen(
+              Queue.offer(queue, {
+                type: "provider_session.updated",
+                driver: CODEX_DRIVER,
+                providerSession: {
+                  ...runtime.providerSession,
+                  extensionStatuses: [{ key: "fence", text: label }],
+                },
+              }),
+            ),
+            Effect.andThen(
+              Stream.fromQueue(sentinels).pipe(
+                Stream.filter((seen) => seen === label),
+                Stream.runHead,
+              ),
+            ),
+          );
+
+        yield* startTestTurn({ runtime, ...threadA! });
+        yield* offerAndFence(makeTerminalEvent(idAllocator, threadA!.providerThread), "idle");
+
+        // Probe #1 at t=1000 (unexpired): park in probe, send command_output.delta, then release.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(firstProbeEntered);
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: threadA!.threadId,
+            providerThreadId: threadA!.providerThread.id,
+            itemId,
+            chunk: "tick-unexpired",
+          },
+          "session-race-unexpired",
+        );
+        yield* Deferred.succeed(blockFirstProbe, undefined);
+
+        // Probe #2 at t=2000: must start a fresh pin (pinnedForMs=0), not restore t=1000.
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* Queue.take(deferredLogs)).pinnedForMs, 0);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // Probe #3 at t=3000 (expired): park in probe, send command_output.delta, then release.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(expiryProbeEntered);
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: threadA!.threadId,
+            providerThreadId: threadA!.providerThread.id,
+            itemId,
+            chunk: "tick-expired",
+          },
+          "session-race-expired",
+        );
+        yield* Deferred.succeed(blockExpiryProbe, undefined);
+
+        // Probe #4 at t=4000: session stays alive, keeps monitoring, and starts a fresh pin.
+        yield* TestClock.adjust("1 second");
+        assert.equal((yield* Queue.take(deferredLogs)).pinnedForMs, 0);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+        assert.equal(yield* Queue.size(expiredLogs), 0);
+
+        // Probe #5 at t=5000: finally expires cleanly with pinnedForMs=1000 and closes.
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "close");
+        assert.equal((yield* Queue.take(expiredLogs)).pinnedForMs, 1_000);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest({
+              state,
+              capabilities: ExclusiveCapabilities,
+              idleTimeoutMs: 1_000,
+              maxIdlePinMs: 1_000,
+              unloads,
+              hasPendingBackgroundWork: Effect.suspend(() =>
+                Ref.modify(probeIndex, (n) => [n + 1, n + 1] as const).pipe(
+                  Effect.flatMap((idx) => {
+                    if (idx === 1) {
+                      return Deferred.succeed(firstProbeEntered, undefined).pipe(
+                        Effect.andThen(Deferred.await(blockFirstProbe)),
+                        Effect.as(true),
+                      );
+                    }
+                    if (idx === 3) {
+                      return Deferred.succeed(expiryProbeEntered, undefined).pipe(
+                        Effect.andThen(Deferred.await(blockExpiryProbe)),
+                        Effect.as(true),
+                      );
+                    }
+                    return Effect.succeed(true);
+                  }),
+                ),
+              ),
+              onEventPulled: (_openIndex, event) =>
+                event.type === "provider_session.updated" &&
+                (event.providerSession.extensionStatuses?.some((s) => s.key === "fence") ?? false)
+                  ? Queue.offer(
+                      sentinels,
+                      event.providerSession.extensionStatuses!.find((s) => s.key === "fence")!.text,
+                    ).pipe(Effect.asVoid)
+                  : Effect.void,
+            }),
+            captureLogs,
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 isolates command_output.delta across replaced native siblings under the same app thread",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sentinels = yield* Queue.unbounded<string>();
+      const deferredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const expiredLogs = yield* Queue.unbounded<Record<string, unknown>>();
+      const unloads = yield* Queue.unbounded<string>();
+      const captureLogs = Logger.layer([
+        Logger.make(({ message }) => {
+          if (!Array.isArray(message)) return;
+          const payload =
+            typeof message[1] === "object" && message[1] !== null
+              ? (message[1] as Record<string, unknown>)
+              : {};
+          if (message[0] === "orchestration-v2.driver-session.idle-thread-unload-deferred") {
+            Queue.offerUnsafe(deferredLogs, payload);
+          } else if (
+            message[0] === "orchestration-v2.driver-session.idle-thread-unload-pin-expired"
+          ) {
+            Queue.offerUnsafe(expiredLogs, payload);
+          }
+        }),
+      ]);
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const { idAllocator, now, providerSessionId, runtime, threads } =
+          yield* setupMultiThreadPinScenario({
+            fixture: "psm-native-sibling-delta",
+            threadNames: ["a", "keeper"],
+          });
+        const [threadA, keeper] = threads;
+        const nativeA = threadA!.providerThread;
+        const nativeB = makeProviderThread({
+          idAllocator,
+          threadId: threadA!.threadId,
+          providerSessionId,
+          nativeThreadId: "native-b",
+          now,
+        });
+        const itemId = TurnItemId.make("turn-item:native-sibling-delta");
+        const runId = idAllocator.derive.run({ threadId: threadA!.threadId, ordinal: 1 });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: threadA!.threadId }),
+              type: "provider-thread.updated",
+              threadId: threadA!.threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: nativeB,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: threadA!.threadId }),
+              type: "turn-item.updated",
+              threadId: threadA!.threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: itemId,
+                threadId: threadA!.threadId,
+                runId,
+                nodeId: idAllocator.derive.rootNode({ runId }),
+                providerThreadId: nativeB.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "command_execution",
+                status: "running",
+                title: null,
+                input: "echo sibling",
+                output: "",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const offerAndFence = (event: ProviderAdapter.ProviderAdapterV2Event, label: string) =>
+          Queue.offer(queue, event).pipe(
+            Effect.andThen(
+              Queue.offer(queue, {
+                type: "provider_session.updated",
+                driver: CODEX_DRIVER,
+                providerSession: {
+                  ...runtime.providerSession,
+                  extensionStatuses: [{ key: "fence", text: label }],
+                },
+              }),
+            ),
+            Effect.andThen(
+              Stream.fromQueue(sentinels).pipe(
+                Stream.filter((seen) => seen === label),
+                Stream.runHead,
+              ),
+            ),
+          );
+        const resetIdleSiblingPair = (phase: string) =>
+          Effect.gen(function* () {
+            yield* runtime.resumeThread({
+              threadId: threadA!.threadId,
+              providerThread: nativeA,
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* startTestTurn({ runtime, threadId: threadA!.threadId, providerThread: nativeA });
+            yield* offerAndFence(makeTerminalEvent(idAllocator, nativeA), `${phase}-idle-a`);
+            yield* runtime.resumeThread({
+              threadId: threadA!.threadId,
+              providerThread: nativeB,
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* startTestTurn({ runtime, threadId: threadA!.threadId, providerThread: nativeB });
+            yield* offerAndFence(makeTerminalEvent(idAllocator, nativeB), `${phase}-idle-b`);
+          });
+        const takeTwo = <T>(q: Queue.Queue<T>) => Effect.all([Queue.take(q), Queue.take(q)]);
+
+        yield* startTestTurn({ runtime, ...keeper! });
+
+        // Phase 1: explicit providerThreadId=native-b renews native-b only; silent native-a expires.
+        yield* resetIdleSiblingPair("p1");
+        yield* TestClock.adjust("1 second");
+        const p1Start = yield* takeTwo(deferredLogs);
+        assert.deepEqual(
+          p1Start.map((entry) => entry.pinnedForMs),
+          [0, 0],
+        );
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: threadA!.threadId,
+            providerThreadId: nativeB.id,
+            itemId,
+            chunk: "b-explicit",
+          },
+          "p1-delta-b",
+        );
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "unload:native-a");
+        const p1Expired = yield* Queue.take(expiredLogs);
+        assert.equal(p1Expired.providerThreadId, nativeA.id);
+        assert.equal(p1Expired.pinnedForMs, 1_000);
+        const p1Renewed = yield* Queue.take(deferredLogs);
+        assert.equal(p1Renewed.providerThreadId, nativeB.id);
+        assert.equal(p1Renewed.pinnedForMs, 0);
+
+        // Phase 2: app-thread-only delta (no providerThreadId) renews loaded native-b only; silent native-a expires.
+        yield* resetIdleSiblingPair("p2");
+        yield* TestClock.adjust("1 second");
+        const p2Start = yield* takeTwo(deferredLogs);
+        assert.deepEqual(
+          p2Start.map((entry) => entry.pinnedForMs),
+          [0, 0],
+        );
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: threadA!.threadId,
+            itemId,
+            chunk: "b-implicit",
+          },
+          "p2-delta-implicit",
+        );
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "unload:native-a");
+        const p2Expired = yield* Queue.take(expiredLogs);
+        assert.equal(p2Expired.providerThreadId, nativeA.id);
+        assert.equal(p2Expired.pinnedForMs, 1_000);
+        const p2Renewed = yield* Queue.take(deferredLogs);
+        assert.equal(p2Renewed.providerThreadId, nativeB.id);
+        assert.equal(p2Renewed.pinnedForMs, 0);
+
+        // Phase 3: explicit providerThreadId=native-a renews native-a only; silent native-b expires.
+        yield* resetIdleSiblingPair("p3");
+        yield* TestClock.adjust("1 second");
+        const p3Start = yield* takeTwo(deferredLogs);
+        assert.deepEqual(
+          p3Start.map((entry) => entry.pinnedForMs),
+          [0, 0],
+        );
+        yield* offerAndFence(
+          {
+            type: "command_output.delta",
+            driver: CODEX_DRIVER,
+            threadId: threadA!.threadId,
+            providerThreadId: nativeA.id,
+            itemId,
+            chunk: "a-explicit",
+          },
+          "p3-delta-a",
+        );
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "unload:native-b");
+        const p3Expired = yield* Queue.take(expiredLogs);
+        assert.equal(p3Expired.providerThreadId, nativeB.id);
+        assert.equal(p3Expired.pinnedForMs, 1_000);
+        const p3Renewed = yield* Queue.take(deferredLogs);
+        assert.equal(p3Renewed.providerThreadId, nativeA.id);
+        assert.equal(p3Renewed.pinnedForMs, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest({
+              state,
+              idleTimeoutMs: 1_000,
+              maxIdlePinMs: 1_000,
+              unloads,
+              hasPendingBackgroundWorkForThread: Effect.succeed(true),
+              onEventPulled: (_openIndex, event) =>
+                event.type === "provider_session.updated" &&
+                (event.providerSession.extensionStatuses?.some((s) => s.key === "fence") ?? false)
+                  ? Queue.offer(
+                      sentinels,
+                      event.providerSession.extensionStatuses!.find((s) => s.key === "fence")!.text,
+                    ).pipe(Effect.asVoid)
+                  : Effect.void,
+            }),
+            captureLogs,
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
+);

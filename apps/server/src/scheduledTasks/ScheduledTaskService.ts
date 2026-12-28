@@ -324,6 +324,16 @@ function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: 
 const DISPATCH_SKIP_LOG_WINDOW_MS = 60_000;
 const DISPATCH_SKIP_LOG_MAX_KEYS = 256;
 
+interface DispatchSkipLogEntry {
+  readonly loggedAtMs: number;
+  readonly seq: number;
+}
+
+interface DispatchSkipLogWindowState {
+  readonly nextSeq: number;
+  readonly buckets: ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, DispatchSkipLogEntry>>;
+}
+
 type DispatchSkipReason =
   | "already_reserved_active_run"
   | "task_deleted_mid_poll"
@@ -547,13 +557,15 @@ export const layer = Layer.effect(
     const webhookFilteredLogWindows = yield* Ref.make<
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
-    const dispatchSkipLogWindows = yield* Ref.make<
-      ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, number>>
-    >(new Map());
+    const dispatchSkipLogWindows = yield* Ref.make<DispatchSkipLogWindowState>({
+      nextSeq: 0,
+      buckets: new Map(),
+    });
     // Separate bounded map prevents stale task_deleted_mid_poll runs from repopulating live buckets.
-    const deletedDispatchSkipLogWindows = yield* Ref.make<
-      ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, number>>
-    >(new Map());
+    const deletedDispatchSkipLogWindows = yield* Ref.make<DispatchSkipLogWindowState>({
+      nextSeq: 0,
+      buckets: new Map(),
+    });
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
@@ -1007,7 +1019,7 @@ export const layer = Layer.effect(
     );
 
     const takeDispatchSkipLogSlot = (
-      windowsRef: Ref.Ref<ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, number>>>,
+      windowsRef: Ref.Ref<DispatchSkipLogWindowState>,
       taskId: ScheduledTaskId,
       reason: DispatchSkipReason,
       canonicalNextRunAt: string | undefined,
@@ -1015,63 +1027,63 @@ export const layer = Layer.effect(
       monotonicNowMs.pipe(
         Effect.flatMap((nowMs) => {
           const subKey = JSON.stringify([reason, canonicalNextRunAt ?? null]);
-          return Ref.modify(
-            windowsRef,
-            (
-              windows,
-            ): readonly [boolean, ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, number>>] => {
-              const lastLoggedAt = windows.get(taskId)?.get(subKey);
-              if (
-                lastLoggedAt !== undefined &&
-                nowMs - lastLoggedAt < DISPATCH_SKIP_LOG_WINDOW_MS
-              ) {
-                return [false, windows];
-              }
-              const next = new Map<ScheduledTaskId, Map<string, number>>();
-              let totalKeys = 0;
-              for (const [entryTaskId, bucket] of windows) {
-                const fresh = new Map<string, number>();
-                for (const [entrySubKey, loggedAt] of bucket) {
-                  if (nowMs - loggedAt < DISPATCH_SKIP_LOG_WINDOW_MS) {
-                    fresh.set(entrySubKey, loggedAt);
-                    totalKeys += 1;
-                  }
-                }
-                if (fresh.size > 0) {
-                  next.set(entryTaskId, fresh);
+          return Ref.modify(windowsRef, (state): readonly [boolean, DispatchSkipLogWindowState] => {
+            const lastEntry = state.buckets.get(taskId)?.get(subKey);
+            if (
+              lastEntry !== undefined &&
+              nowMs - lastEntry.loggedAtMs < DISPATCH_SKIP_LOG_WINDOW_MS
+            ) {
+              return [false, state];
+            }
+            const next = new Map<ScheduledTaskId, Map<string, DispatchSkipLogEntry>>();
+            let totalKeys = 0;
+            for (const [entryTaskId, bucket] of state.buckets) {
+              const fresh = new Map<string, DispatchSkipLogEntry>();
+              for (const [entrySubKey, entry] of bucket) {
+                if (nowMs - entry.loggedAtMs < DISPATCH_SKIP_LOG_WINDOW_MS) {
+                  fresh.set(entrySubKey, entry);
+                  totalKeys += 1;
                 }
               }
-              const targetBucket = next.get(taskId) ?? new Map<string, number>();
-              if (!targetBucket.has(subKey)) {
-                while (totalKeys >= DISPATCH_SKIP_LOG_MAX_KEYS) {
-                  let oldestTaskId: ScheduledTaskId | undefined;
-                  let oldestSubKey: string | undefined;
-                  let oldestLoggedAt = Number.POSITIVE_INFINITY;
-                  for (const [entryTaskId, bucket] of next) {
-                    for (const [entrySubKey, loggedAt] of bucket) {
-                      if (loggedAt < oldestLoggedAt) {
-                        oldestLoggedAt = loggedAt;
-                        oldestTaskId = entryTaskId;
-                        oldestSubKey = entrySubKey;
-                      }
+              if (fresh.size > 0) {
+                next.set(entryTaskId, fresh);
+              }
+            }
+            const targetBucket = next.get(taskId) ?? new Map<string, DispatchSkipLogEntry>();
+            if (!targetBucket.has(subKey)) {
+              while (totalKeys >= DISPATCH_SKIP_LOG_MAX_KEYS) {
+                let oldestTaskId: ScheduledTaskId | undefined;
+                let oldestSubKey: string | undefined;
+                let oldestLoggedAt = Number.POSITIVE_INFINITY;
+                let oldestSeq = Number.POSITIVE_INFINITY;
+                for (const [entryTaskId, bucket] of next) {
+                  for (const [entrySubKey, entry] of bucket) {
+                    if (
+                      entry.loggedAtMs < oldestLoggedAt ||
+                      (entry.loggedAtMs === oldestLoggedAt && entry.seq < oldestSeq)
+                    ) {
+                      oldestLoggedAt = entry.loggedAtMs;
+                      oldestSeq = entry.seq;
+                      oldestTaskId = entryTaskId;
+                      oldestSubKey = entrySubKey;
                     }
                   }
-                  if (oldestTaskId === undefined || oldestSubKey === undefined) break;
-                  const oldestBucket = next.get(oldestTaskId);
-                  oldestBucket?.delete(oldestSubKey);
-                  if (oldestBucket !== undefined && oldestBucket.size === 0) {
-                    next.delete(oldestTaskId);
-                  }
-                  totalKeys -= 1;
                 }
+                if (oldestTaskId === undefined || oldestSubKey === undefined) break;
+                const oldestBucket = next.get(oldestTaskId);
+                oldestBucket?.delete(oldestSubKey);
+                if (oldestBucket !== undefined && oldestBucket.size === 0) {
+                  next.delete(oldestTaskId);
+                }
+                totalKeys -= 1;
               }
-              targetBucket.delete(subKey);
-              targetBucket.set(subKey, nowMs);
-              next.delete(taskId);
-              next.set(taskId, targetBucket);
-              return [true, next];
-            },
-          );
+            }
+            targetBucket.delete(subKey);
+            targetBucket.set(subKey, { loggedAtMs: nowMs, seq: state.nextSeq });
+            next.delete(taskId);
+            next.set(taskId, targetBucket);
+            return [true, { nextSeq: state.nextSeq + 1, buckets: next }];
+          });
         }),
       );
 
@@ -1079,7 +1091,7 @@ export const layer = Layer.effect(
       readonly task: ScheduledTask;
       readonly trigger: "scheduled";
       readonly reason: DispatchSkipReason;
-      readonly windowsRef?: Ref.Ref<ReadonlyMap<ScheduledTaskId, ReadonlyMap<string, number>>>;
+      readonly windowsRef?: Ref.Ref<DispatchSkipLogWindowState>;
     }) {
       const canonicalLastRunAt = canonicalIsoTimestamp(input.task.lastRunAt);
       const canonicalNextRunAt = canonicalIsoTimestamp(input.task.nextRunAt);
@@ -1102,11 +1114,11 @@ export const layer = Layer.effect(
     });
 
     const forgetDispatchSkipLogWindows = (id: ScheduledTaskId) =>
-      Ref.update(dispatchSkipLogWindows, (windows) => {
-        if (!windows.has(id)) return windows;
-        const next = new Map(windows);
-        next.delete(id);
-        return next;
+      Ref.update(dispatchSkipLogWindows, (state) => {
+        if (!state.buckets.has(id)) return state;
+        const buckets = new Map(state.buckets);
+        buckets.delete(id);
+        return { ...state, buckets };
       });
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (

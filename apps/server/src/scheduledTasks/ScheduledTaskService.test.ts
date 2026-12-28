@@ -1654,3 +1654,89 @@ it.effect("bounds skip-log dedupe keys at 256 and clears only the exact deleted 
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("evicts scheduler skip-log dedupe keys in strict arrival order on equal timestamps", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = DateTime.makeUnsafe("2026-09-09T12:00:00.000Z");
+    yield* TestClock.setTime(DateTime.toEpochMillis(now));
+    const { entries, loggerLayer } = captureSkipWarnings();
+    let tick: Effect.Effect<void> = Effect.void;
+    let onTriggerLaunch: Effect.Effect<void> = Effect.void;
+    const layer = makeSkipReceiptTestLayer({
+      onRegister: (effect) => {
+        tick = effect;
+      },
+      onLaunch: () => onTriggerLaunch,
+      loggerLayer,
+    });
+
+    yield* Effect.gen(function* () {
+      const taskA = ScheduledTaskId.make("task:fifo-a");
+      const taskB = ScheduledTaskId.make("task:fifo-b");
+      const mutator = ScheduledTaskId.make("task:mutator-fifo");
+      const resetMutator = sql`UPDATE scheduled_tasks SET enabled = 1, last_run_status = 'never', next_run_at = '2026-09-09T11:40:00.000Z' WHERE task_id = ${mutator}`;
+
+      yield* insertDueTask(sql, { id: mutator, next: "2026-09-09T11:40:00.000Z" });
+      yield* insertDueTask(sql, { id: taskA, next: "2026-09-09T11:50:00.000Z" });
+      yield* insertDueTask(sql, { id: taskB, next: "2026-09-09T11:51:00.000Z" });
+      onTriggerLaunch =
+        sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id LIKE 'task:fifo-%'`.pipe(
+          Effect.orDie,
+        );
+
+      // Record A1 (seq 0) then B1 (seq 1) at the same millisecond.
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [
+          [taskA, "2026-09-09T11:50:00.000Z"],
+          [taskB, "2026-09-09T11:51:00.000Z"],
+        ],
+      );
+
+      // Record A2 (seq 2) at the same millisecond; bucket A moves after bucket B in Map order.
+      entries.length = 0;
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:52:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [[taskA, "2026-09-09T11:52:00.000Z"]],
+      );
+
+      // Fill with 254 distinct keys (total 257 > cap 256) at the same millisecond; evicts A1.
+      entries.length = 0;
+      yield* resetMutator;
+      for (let i = 0; i < 254; i += 1) {
+        yield* insertDueTask(sql, {
+          id: `task:fifo-fill-${String(i).padStart(3, "0")}`,
+          next: "2026-09-09T11:55:00.000Z",
+        });
+      }
+      yield* tick;
+      assert.equal(entries.length, 254);
+
+      // B1 and A2 must still be retained; check them before A1.
+      entries.length = 0;
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:51:00.000Z' WHERE task_id = ${taskB}`;
+      yield* tick;
+      assert.deepEqual(entries, []);
+
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:52:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(entries, []);
+
+      // A1 must have been evicted ahead of B1.
+      yield* resetMutator;
+      yield* sql`UPDATE scheduled_tasks SET enabled = 1, next_run_at = '2026-09-09T11:50:00.000Z' WHERE task_id = ${taskA}`;
+      yield* tick;
+      assert.deepEqual(
+        entries.map((entry) => [entry.taskId, entry.nextRunAt]),
+        [[taskA, "2026-09-09T11:50:00.000Z"]],
+      );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

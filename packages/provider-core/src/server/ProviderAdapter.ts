@@ -191,6 +191,7 @@ export const ProviderAdapterV2Event = Schema.Union([
     type: Schema.Literal("command_output.delta"),
     driver: ProviderDriverKind,
     threadId: ThreadId,
+    providerThreadId: Schema.optionalKey(ProviderThreadId),
     itemId: TurnItemId,
     chunk: Schema.String,
   }),

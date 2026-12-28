@@ -345,6 +345,7 @@ interface LiveSessionEntry {
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<void, never> | null;
   readonly pinnedSinceMs: number | null;
+  readonly pinActivityGeneration: number;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
 }
@@ -476,6 +477,13 @@ function providerEventActivityTarget(
     case "plan.updated":
       return { threadId: event.plan.threadId };
     case "command_output.delta":
+      // Exhaustiveness-only here: the event pump returns early before calling this helper.
+      return event.providerThreadId === undefined
+        ? { threadId: event.threadId }
+        : {
+            threadId: event.threadId,
+            providerThreadId: event.providerThreadId,
+          };
     case "prompt_suggestion.updated":
       // Exhaustiveness-only here: the event pump returns early before calling this helper.
       return { threadId: event.threadId };
@@ -490,6 +498,7 @@ function providerEventActivityTarget(
 function renewThreadIdlePin(
   idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>,
   target: ProviderEventActivityTarget,
+  loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>,
 ): ReadonlyMap<ProviderThreadId, IdleThreadUnload> {
   if (idleThreadUnloads.size === 0) return idleThreadUnloads;
   if (target.providerThreadId !== undefined) {
@@ -510,22 +519,28 @@ function renewThreadIdlePin(
     return next;
   }
   if (target.threadId === undefined) return idleThreadUnloads;
-  let next: Map<ProviderThreadId, IdleThreadUnload> | undefined;
+  const loadedKey = loadedProviderThreadKeyByThread.get(target.threadId);
+  let match: readonly [ProviderThreadId, IdleThreadUnload] | undefined;
   for (const [providerThreadId, pending] of idleThreadUnloads) {
-    if (
-      pending.threadId !== target.threadId ||
-      (pending.fiber === null && pending.pinnedSinceMs === null)
-    ) {
+    if (pending.threadId !== target.threadId) continue;
+    if (loadedKey !== undefined && !isLoadKeyFor(loadedKey, pending.providerThread)) {
       continue;
     }
-    next ??= new Map(idleThreadUnloads);
-    next.set(providerThreadId, {
-      ...pending,
-      pinnedSinceMs: null,
-      activityGeneration: pending.activityGeneration + 1,
-    });
+    if (match !== undefined) return idleThreadUnloads;
+    match = [providerThreadId, pending];
   }
-  return next ?? idleThreadUnloads;
+  if (match === undefined) return idleThreadUnloads;
+  const [providerThreadId, pending] = match;
+  if (pending.fiber === null && pending.pinnedSinceMs === null) {
+    return idleThreadUnloads;
+  }
+  const next = new Map(idleThreadUnloads);
+  next.set(providerThreadId, {
+    ...pending,
+    pinnedSinceMs: null,
+    activityGeneration: pending.activityGeneration + 1,
+  });
+  return next;
 }
 
 function providerThreadRuntimeKey(
@@ -1537,7 +1552,9 @@ export const layerWithOptions = (
       const removeLiveEntry = Effect.fn("ProviderSessionManager.removeLiveEntry")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
+          readonly onlyIfRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
           readonly onlyIfIdleGeneration?: number;
+          readonly onlyIfPinActivityGeneration?: number;
           readonly keepIfBusyOtherThan?: OwnBusyTurns;
           readonly keepIf?: Effect.Effect<boolean>;
         }): Effect.fn.Return<readonly [Option.Option<LiveSessionEntry>, DateTime.Utc]> {
@@ -1553,10 +1570,19 @@ export const layerWithOptions = (
                 if (existing !== candidate) {
                   return [existing === undefined ? "gone" : "changed", current] as const;
                 }
+                if (input.onlyIfRuntime !== undefined && existing.runtime !== input.onlyIfRuntime) {
+                  return ["kept", current] as const;
+                }
                 if (
                   input.onlyIfIdleGeneration !== undefined &&
                   (existing.busyTurns.size > 0 ||
                     existing.idleGeneration !== input.onlyIfIdleGeneration)
+                ) {
+                  return ["kept", current] as const;
+                }
+                if (
+                  input.onlyIfPinActivityGeneration !== undefined &&
+                  existing.pinActivityGeneration !== input.onlyIfPinActivityGeneration
                 ) {
                   return ["kept", current] as const;
                 }
@@ -1638,7 +1664,9 @@ export const layerWithOptions = (
         readonly detail?: string;
         readonly detachedThreadId?: ThreadId;
         readonly cancelIdleFiber?: boolean;
+        readonly onlyIfRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly onlyIfIdleGeneration?: number;
+        readonly onlyIfPinActivityGeneration?: number;
         readonly keepIfBusyOtherThan?: OwnBusyTurns;
         readonly keepIf?: Effect.Effect<boolean>;
         readonly gracefulSubscribers?: boolean;
@@ -1777,8 +1805,9 @@ export const layerWithOptions = (
           ) {
             return;
           }
-          // Capture runtime identity before yielding; replacements can reuse the session id.
+          // Capture runtime identity and pin generation before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
+          const observedPinActivityGeneration = entry.pinActivityGeneration;
           const hasPendingWork =
             (probedRuntime.hasPendingBackgroundWork === undefined
               ? false
@@ -1798,7 +1827,7 @@ export const layerWithOptions = (
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;
             if (now - pinnedSinceMs < maxIdlePinMs) {
-              const shouldContinuePin = yield* Ref.modify(sessions, (latest) => {
+              const deferOutcome = yield* Ref.modify(sessions, (latest) => {
                 const latestEntry = latest.get(key);
                 if (
                   latestEntry === undefined ||
@@ -1806,24 +1835,39 @@ export const layerWithOptions = (
                   latestEntry.idleGeneration !== input.generation ||
                   latestEntry.runtime !== probedRuntime
                 ) {
-                  return [false, latest] as const;
+                  return ["skipped", latest] as const;
+                }
+                if (latestEntry.pinActivityGeneration !== observedPinActivityGeneration) {
+                  return ["activity_changed", latest] as const;
                 }
                 const updated = new Map(latest);
                 updated.set(key, { ...latestEntry, pinnedSinceMs });
-                return [true, updated] as const;
+                return ["deferred", updated] as const;
               });
-              if (!shouldContinuePin) {
+              if (deferOutcome === "skipped") {
                 return;
               }
-              yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
-                providerSessionId: input.providerSessionId,
-                pinnedForMs: now - pinnedSinceMs,
-              }).pipe(Effect.ignoreCause);
+              if (deferOutcome === "deferred") {
+                yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
+                  providerSessionId: input.providerSessionId,
+                  pinnedForMs: now - pinnedSinceMs,
+                }).pipe(Effect.ignoreCause);
+              }
               // Recheck on this fiber; scheduleIdleReleaseInternal would interrupt it and self-deadlock.
               yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
               return yield* releaseIfStillIdle(input);
             }
             pinExpiredForMs = now - pinnedSinceMs;
+          }
+          const latestBeforeArchive = (yield* Ref.get(sessions)).get(key);
+          if (
+            latestBeforeArchive?.runtime === probedRuntime &&
+            latestBeforeArchive.busyTurns.size === 0 &&
+            latestBeforeArchive.idleGeneration === input.generation &&
+            latestBeforeArchive.pinActivityGeneration !== observedPinActivityGeneration
+          ) {
+            yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
+            return yield* releaseIfStillIdle(input);
           }
           // Closing skips the threads' own idle unloads, so archive delivered children first.
           yield* Effect.forEach(
@@ -1838,12 +1882,14 @@ export const layerWithOptions = (
               }),
             { discard: true },
           );
-          // Adapter probes yield; guard busyTurns and idleGeneration atomically when removing the entry.
+          // Adapter probes yield; guard runtime, busyTurns, idleGeneration, and pin activity atomically.
           yield* releaseEntry({
             providerSessionId: input.providerSessionId,
             reason: "idle_timeout",
             cancelIdleFiber: false,
+            onlyIfRuntime: probedRuntime,
             onlyIfIdleGeneration: input.generation,
+            onlyIfPinActivityGeneration: observedPinActivityGeneration,
             ...(pinExpiredForMs === undefined
               ? {}
               : {
@@ -1863,6 +1909,16 @@ export const layerWithOptions = (
               }),
             ),
           );
+          const latestAfterRelease = (yield* Ref.get(sessions)).get(key);
+          if (
+            latestAfterRelease?.runtime === probedRuntime &&
+            latestAfterRelease.busyTurns.size === 0 &&
+            latestAfterRelease.idleGeneration === input.generation &&
+            latestAfterRelease.pinActivityGeneration !== observedPinActivityGeneration
+          ) {
+            yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
+            return yield* releaseIfStillIdle(input);
+          }
         },
       );
 
@@ -1901,15 +1957,24 @@ export const layerWithOptions = (
           if (latest === undefined || latest.runtime !== entry.runtime) {
             return current;
           }
-          const idleThreadUnloads = renewThreadIdlePin(latest.idleThreadUnloads, target);
-          const clearSessionPin = latest.pinnedSinceMs !== null;
-          if (!clearSessionPin && idleThreadUnloads === latest.idleThreadUnloads) {
+          const idleThreadUnloads = renewThreadIdlePin(
+            latest.idleThreadUnloads,
+            target,
+            latest.loadedProviderThreadKeyByThread,
+          );
+          const renewSessionPin = latest.pinnedSinceMs !== null || latest.idleFiber !== null;
+          if (!renewSessionPin && idleThreadUnloads === latest.idleThreadUnloads) {
             return current;
           }
           const updated = new Map(current);
           updated.set(key, {
             ...latest,
-            ...(clearSessionPin ? { pinnedSinceMs: null } : {}),
+            ...(renewSessionPin
+              ? {
+                  pinnedSinceMs: null,
+                  pinActivityGeneration: latest.pinActivityGeneration + 1,
+                }
+              : {}),
             idleThreadUnloads,
           });
           return updated;
@@ -1939,7 +2004,11 @@ export const layerWithOptions = (
               ) {
                 return latest;
               }
-              const idleThreadUnloads = renewThreadIdlePin(latestEntry.idleThreadUnloads, target);
+              const idleThreadUnloads = renewThreadIdlePin(
+                latestEntry.idleThreadUnloads,
+                target,
+                latestEntry.loadedProviderThreadKeyByThread,
+              );
               if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
                 return latest;
               }
@@ -1971,7 +2040,11 @@ export const layerWithOptions = (
           }
           const idleThreadUnloads =
             options?.providerActivity === true && options.activityTarget !== undefined
-              ? renewThreadIdlePin(latestEntry.idleThreadUnloads, options.activityTarget)
+              ? renewThreadIdlePin(
+                  latestEntry.idleThreadUnloads,
+                  options.activityTarget,
+                  latestEntry.loadedProviderThreadKeyByThread,
+                )
               : latestEntry.idleThreadUnloads;
           if (latestEntry.busyTurns.size > 0) {
             if (idleThreadUnloads === latestEntry.idleThreadUnloads) {
@@ -1991,7 +2064,12 @@ export const layerWithOptions = (
             idleGeneration: generation,
             idleFiber,
             idleThreadUnloads,
-            ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
+            ...(options?.providerActivity === true
+              ? {
+                  pinnedSinceMs: null,
+                  pinActivityGeneration: latestEntry.pinActivityGeneration + 1,
+                }
+              : {}),
           });
           return updated;
         });
@@ -3329,9 +3407,12 @@ export const layerWithOptions = (
             if (shutdownSignal.received) return Effect.void;
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
-              return renewPinForActivityFast(entry, { threadId: nativeEvent.threadId }).pipe(
-                Effect.andThen(commandOutput.append(nativeEvent)),
-              );
+              return renewPinForActivityFast(entry, {
+                threadId: nativeEvent.threadId,
+                ...(nativeEvent.providerThreadId === undefined
+                  ? {}
+                  : { providerThreadId: nativeEvent.providerThreadId }),
+              }).pipe(Effect.andThen(commandOutput.append(nativeEvent)));
             }
             // A query process can exit under a live session, after the run's last event.
             if (nativeEvent.type === "background_work.lost") {
@@ -3703,6 +3784,7 @@ export const layerWithOptions = (
                 busyTurns: new Set(),
                 idleFiber: null,
                 pinnedSinceMs: null,
+                pinActivityGeneration: 0,
                 idleThreadUnloads: new Map(),
               };
               yield* Ref.update(sessions, (current) => {
