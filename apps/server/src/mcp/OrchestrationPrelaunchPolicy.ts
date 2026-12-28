@@ -319,7 +319,11 @@ export function collectProviderModelAliases(input: {
     if (advertised !== undefined) {
       extras.push(advertised.slug, advertised.name, ...(advertised.aliases ?? []));
     }
-    const legacyAntigravityBase = findLegacyAntigravityBaseModel(input.provider, seed);
+    const legacyAntigravityBase =
+      findLegacyAntigravityBaseModel(input.provider, advertised?.slug ?? seed) ??
+      (advertised !== undefined && advertised.slug.toLowerCase() !== seed.toLowerCase()
+        ? findLegacyAntigravityBaseModel(input.provider, seed)
+        : undefined);
     if (legacyAntigravityBase !== undefined) {
       extras.push(
         legacyAntigravityBase.slug,

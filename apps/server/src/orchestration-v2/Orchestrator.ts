@@ -6715,6 +6715,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const steeringForceRestartFromCapabilities = (input: {
+    readonly forceRestart?: boolean;
+    readonly selectionMustApplyNow?: boolean;
+    readonly targetProviderInstanceId: ModelSelection["instanceId"];
+    readonly modelSelection: ModelSelection;
+    readonly attachmentsCount: number;
+    readonly capabilities: {
+      readonly turns: { readonly activeSteeringAcceptsAttachments?: boolean | undefined };
+    };
+  }): boolean =>
+    input.forceRestart === true ||
+    input.selectionMustApplyNow === true ||
+    input.targetProviderInstanceId !== input.modelSelection.instanceId ||
+    (input.attachmentsCount > 0 &&
+      input.capabilities.turns.activeSteeringAcceptsAttachments === false);
+
   const prelaunchSelectionsForSteering = (input: {
     readonly steeringPolicy: "active_steering" | "interrupt_restart";
     readonly targetModelSelection: ModelSelection | undefined;
@@ -7002,16 +7018,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const selectionMustApplyNow =
       selectionChanged &&
       (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
-    const attachmentsNeedRestart =
-      input.attachments.length > 0 &&
-      session.providerSession.capabilities.turns.activeSteeringAcceptsAttachments === false;
     const steeringPolicy = yield* mapDispatchError(input.command)(
       commandPolicy.decideSteeringExecution({
         commandId: input.command.commandId,
         threadId: input.command.threadId,
         providerInstanceId: targetRun.providerInstanceId,
         capabilities: session.providerSession.capabilities,
-        forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
+        forceRestart: steeringForceRestartFromCapabilities({
+          forceRestart: input.forceRestart,
+          selectionMustApplyNow,
+          targetProviderInstanceId: targetRun.providerInstanceId,
+          modelSelection: input.modelSelection,
+          attachmentsCount: input.attachments.length,
+          capabilities: session.providerSession.capabilities,
+        }),
       }),
     );
     if (messageRequiresPrelaunchPolicy(input)) {
@@ -12744,20 +12764,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .get(target.providerInstanceId)
         .pipe(mapDispatchError(command));
       const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+      const selectionChanged = !modelSelectionsEqual(target.modelSelection, modelSelection);
+      const providerInstanceChanged = target.providerInstanceId !== modelSelection.instanceId;
+      const knownForceRestart = steeringForceRestartFromCapabilities({
+        targetProviderInstanceId: target.providerInstanceId,
+        modelSelection,
+        attachmentsCount: queuedMessage.attachments.length,
+        capabilities,
+      });
       const parkedSteeringPolicy = yield* commandPolicy
         .decideSteeringExecution({
           commandId: command.commandId,
           threadId: command.threadId,
           providerInstanceId: target.providerInstanceId,
           capabilities,
+          forceRestart: knownForceRestart,
         })
         .pipe(mapDispatchError(command));
-      for (const policyModelSelection of prelaunchSelectionsForSteering({
-        steeringPolicy: parkedSteeringPolicy,
-        targetModelSelection: target.modelSelection,
-        modelSelection,
-        steerCarriesSelection: true,
-      })) {
+      const canInterruptRestart =
+        capabilities.turns.supportsInterrupt &&
+        capabilities.turns.supportsSteeringByInterruptRestart;
+      // Live sessionCapabilities decide planSelectionTransition, so defer checking the
+      // parked target selection until deliverDeferredSteers runs the live guard.
+      const deferTargetPrelaunchCheck =
+        parkedSteeringPolicy === "active_steering" &&
+        selectionChanged &&
+        !providerInstanceChanged &&
+        canInterruptRestart;
+      const policySelections = deferTargetPrelaunchCheck
+        ? [modelSelection]
+        : prelaunchSelectionsForSteering({
+            steeringPolicy: parkedSteeringPolicy,
+            targetModelSelection: target.modelSelection,
+            modelSelection,
+            steerCarriesSelection: true,
+          });
+      for (const policyModelSelection of policySelections) {
         yield* ensurePromotePrelaunchAllowed(policyModelSelection);
       }
       yield* emitEvent({
@@ -12822,17 +12864,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const selectionMustApplyNow =
           selectionChanged &&
           (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
-        const attachmentsNeedRestart =
-          queuedMessage.attachments.length > 0 &&
-          targetSession.providerSession.capabilities.turns.activeSteeringAcceptsAttachments ===
-            false;
         const steeringPolicy = yield* mapDispatchError(command)(
           commandPolicy.decideSteeringExecution({
             commandId: command.commandId,
             threadId: command.threadId,
             providerInstanceId: target.providerInstanceId,
             capabilities: targetSession.providerSession.capabilities,
-            forceRestart: selectionMustApplyNow || attachmentsNeedRestart,
+            forceRestart: steeringForceRestartFromCapabilities({
+              selectionMustApplyNow,
+              targetProviderInstanceId: target.providerInstanceId,
+              modelSelection,
+              attachmentsCount: queuedMessage.attachments.length,
+              capabilities: targetSession.providerSession.capabilities,
+            }),
           }),
         );
         for (const policyModelSelection of prelaunchSelectionsForSteering({

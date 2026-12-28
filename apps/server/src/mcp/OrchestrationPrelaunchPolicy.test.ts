@@ -1147,5 +1147,27 @@ describe("OrchestrationPrelaunchPolicy", () => {
     });
     expect(fallbackAliases).toContain("base-family-max");
     expect(fallbackAliases).toContain("family-alias-max");
+
+    const aliasVariantProvider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        ...legacyFamilyProvider.models,
+        {
+          slug: "base-family-very-high",
+          name: "Base Family Very High",
+          aliases: ["base-family-max-alias"],
+          capabilities: null,
+        },
+      ],
+    };
+    const aliasVariantAliases = collectProviderModelAliases({
+      provider: aliasVariantProvider,
+      model: "base-family-max-alias",
+      options: [{ id: "depth_mode", value: "max" }],
+    });
+    expect(aliasVariantAliases).toContain("base-family-very-high");
+    expect(aliasVariantAliases).toContain("base-family");
+    expect(aliasVariantAliases).toContain("family-alias");
+    expect(aliasVariantAliases).toContain("family-alias-max");
   });
 });

@@ -401,15 +401,13 @@ const make = Effect.gen(function* () {
           existing: MergedRemoteModel["options"],
           incoming: MergedRemoteModel["options"],
         ): MergedRemoteModel["options"] => {
-          if (existing === undefined) return incoming;
-          if (incoming === undefined) return existing;
+          if (existing === undefined && incoming === undefined) return undefined;
           const byId = new Map<string, MergedRemoteOption>();
-          for (const option of existing) byId.set(option.id, option);
-          for (const option of incoming) {
+          const mergeOption = (option: MergedRemoteOption) => {
             const prev = byId.get(option.id);
             if (prev === undefined) {
               byId.set(option.id, option);
-              continue;
+              return;
             }
             const mergedValues = [...new Set([...prev.values, ...option.values])];
             const roleConflict =
@@ -425,7 +423,9 @@ const make = Effect.gen(function* () {
               ...(role === undefined ? {} : { role }),
               ...(roleConflict ? { roleConflict: true } : {}),
             });
-          }
+          };
+          for (const option of existing ?? []) mergeOption(option);
+          for (const option of incoming ?? []) mergeOption(option);
           return [...byId.values()];
         };
         const mergeRemoteModels = (
@@ -434,14 +434,30 @@ const make = Effect.gen(function* () {
         ): Array<MergedRemoteModel> => {
           const byId = new Map<string, MergedRemoteModel>();
           const mergeOne = (entry: MergedRemoteModel) => {
-            const prev = byId.get(entry.id);
+            const key = entry.id.toLowerCase();
+            const prev = byId.get(key);
             if (prev === undefined) {
-              byId.set(entry.id, entry);
+              const normalizedOptions = mergeRemoteOptions(undefined, entry.options);
+              byId.set(key, {
+                ...entry,
+                ...(normalizedOptions === undefined ? {} : { options: normalizedOptions }),
+              });
               return;
             }
-            const mergedAliases = [...new Set([...(prev.aliases ?? []), ...(entry.aliases ?? [])])];
+            const extraAliases: Array<string> = [];
+            if (entry.id !== prev.id) extraAliases.push(entry.id);
+            if (
+              prev.label !== undefined &&
+              entry.label !== undefined &&
+              prev.label.toLowerCase() !== entry.label.toLowerCase()
+            ) {
+              extraAliases.push(entry.label);
+            }
+            const mergedAliases = [
+              ...new Set([...(prev.aliases ?? []), ...(entry.aliases ?? []), ...extraAliases]),
+            ];
             const mergedOptions = mergeRemoteOptions(prev.options, entry.options);
-            byId.set(entry.id, {
+            byId.set(key, {
               ...prev,
               ...(prev.label === undefined && entry.label !== undefined
                 ? { label: entry.label }
@@ -529,52 +545,75 @@ const make = Effect.gen(function* () {
               }
             }
           }
-          if (
-            remoteProvider.driverKind === "antigravity" &&
-            model.includes("-") &&
-            (omitted || initialCatalogFiltered)
-          ) {
-            let prefix = model;
+          const findAdvertisedRemoteModel = (
+            models: ReadonlyArray<MergedRemoteModel>,
+            candidate: string,
+          ) =>
+            models.find((entry) => matchesRemoteSlug(entry, candidate)) ??
+            models.find((entry) => matchesRemoteModel(entry, candidate));
+          if (remoteProvider.driverKind === "antigravity" && (omitted || initialCatalogFiltered)) {
+            const initialAdvertisedRemoteModel = findAdvertisedRemoteModel(mergedModels, model);
+            const initialCanonicalSlug = initialAdvertisedRemoteModel?.id ?? model;
+            const prefixSearchSeeds: Array<string> = [];
+            for (const seed of [initialCanonicalSlug, model]) {
+              if (!seed.includes("-")) continue;
+              if (
+                prefixSearchSeeds.some((existing) => existing.toLowerCase() === seed.toLowerCase())
+              ) {
+                continue;
+              }
+              prefixSearchSeeds.push(seed);
+            }
+            const searchedPrefixes = new Set<string>();
             let prefixQueries = 0;
-            while (prefix.includes("-")) {
-              prefix = prefix.slice(0, prefix.lastIndexOf("-")).trim();
-              if (prefix.length === 0) break;
-              const prefixLower = prefix.toLowerCase();
-              if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
-                break;
-              }
-              if (prefixQueries >= MAX_REMOTE_CAPABILITY_PREFIX_QUERIES) {
-                identityIncomplete = true;
-                incompleteDetail =
-                  "Remote capabilities prefix lookup hit the query cap before confirming the Antigravity base family";
-                break;
-              }
-              prefixQueries += 1;
-              const prefixSearch = yield* fetchSearch(prefix);
-              mergedModels = mergeRemoteModels(mergedModels, prefixSearch.models);
-              if (!prefixSearch.providerFound) {
-                identityIncomplete = true;
-                incompleteDetail =
-                  "Remote capabilities prefix search response did not include the target provider catalog";
-              } else if (prefixSearch.catalogFiltered === undefined) {
-                identityIncomplete = true;
-                incompleteDetail =
-                  "Remote peer capabilities response omitted model-identity metadata";
-              }
-              if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
-                break;
-              }
-              if (prefixSearch.providerFound && prefixSearch.catalogFiltered !== undefined) {
-                if (prefixSearch.omittedModels > 0) {
+            let foundLegacyBase = false;
+            for (const seed of prefixSearchSeeds) {
+              let prefix = seed;
+              while (prefix.includes("-")) {
+                prefix = prefix.slice(0, prefix.lastIndexOf("-")).trim();
+                if (prefix.length === 0) break;
+                const prefixLower = prefix.toLowerCase();
+                if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
+                  foundLegacyBase = true;
+                  break;
+                }
+                if (searchedPrefixes.has(prefixLower)) continue;
+                if (prefixQueries >= MAX_REMOTE_CAPABILITY_PREFIX_QUERIES) {
                   identityIncomplete = true;
                   incompleteDetail =
-                    "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
-                } else if (prefixSearch.catalogFiltered) {
+                    "Remote capabilities prefix lookup hit the query cap before confirming the Antigravity base family";
+                  break;
+                }
+                searchedPrefixes.add(prefixLower);
+                prefixQueries += 1;
+                const prefixSearch = yield* fetchSearch(prefix);
+                mergedModels = mergeRemoteModels(mergedModels, prefixSearch.models);
+                if (!prefixSearch.providerFound) {
                   identityIncomplete = true;
                   incompleteDetail =
-                    "Remote capabilities filtered matching models before confirming the Antigravity base family";
+                    "Remote capabilities prefix search response did not include the target provider catalog";
+                } else if (prefixSearch.catalogFiltered === undefined) {
+                  identityIncomplete = true;
+                  incompleteDetail =
+                    "Remote peer capabilities response omitted model-identity metadata";
+                }
+                if (mergedModels.some((entry) => entry.id.toLowerCase() === prefixLower)) {
+                  foundLegacyBase = true;
+                  break;
+                }
+                if (prefixSearch.providerFound && prefixSearch.catalogFiltered !== undefined) {
+                  if (prefixSearch.omittedModels > 0) {
+                    identityIncomplete = true;
+                    incompleteDetail =
+                      "Remote capabilities prefix search was truncated before confirming the Antigravity base family";
+                  } else if (prefixSearch.catalogFiltered) {
+                    identityIncomplete = true;
+                    incompleteDetail =
+                      "Remote capabilities filtered matching models before confirming the Antigravity base family";
+                  }
                 }
               }
+              if (foundLegacyBase) break;
             }
           }
           const summaryModels = mergedModels.map((entry) => {
@@ -609,16 +648,24 @@ const make = Effect.gen(function* () {
             options,
           });
           if (!identityIncomplete) {
-            const lowerModel = model.toLowerCase();
-            const advertisedRemoteModel =
-              mergedModels.find((entry) => matchesRemoteSlug(entry, model)) ??
-              mergedModels.find((entry) => matchesRemoteModel(entry, model));
-            const legacyAntigravityBaseRemoteModel =
+            const advertisedRemoteModel = findAdvertisedRemoteModel(mergedModels, model);
+            const canonicalSlug = advertisedRemoteModel?.id ?? model;
+            const resolveLegacyAntigravityResolution = (candidate: string) => {
+              const lowerCandidate = candidate.toLowerCase();
+              const base = mergedModels
+                .filter((entry) => lowerCandidate.startsWith(`${entry.id.toLowerCase()}-`))
+                .toSorted((left, right) => right.id.length - left.id.length)[0];
+              if (base === undefined) return undefined;
+              return { base, suffix: candidate.slice(base.id.length + 1) };
+            };
+            const legacyAntigravityResolution =
               remoteProvider.driverKind === "antigravity"
-                ? mergedModels
-                    .filter((entry) => lowerModel.startsWith(`${entry.id.toLowerCase()}-`))
-                    .toSorted((left, right) => right.id.length - left.id.length)[0]
+                ? (resolveLegacyAntigravityResolution(canonicalSlug) ??
+                  (canonicalSlug.toLowerCase() !== model.toLowerCase()
+                    ? resolveLegacyAntigravityResolution(model)
+                    : undefined))
                 : undefined;
+            const legacyAntigravityBaseRemoteModel = legacyAntigravityResolution?.base;
             const suffixedBaseRemoteModel = (() => {
               if (advertisedRemoteModel !== undefined) return undefined;
               const separator = model.lastIndexOf("-");
@@ -655,17 +702,14 @@ const make = Effect.gen(function* () {
                 advertisedDescriptor
               );
             };
-            const separator = model.lastIndexOf("-");
-            if (separator > 0) {
-              const family = model.slice(0, separator);
-              const suffixLower = model.slice(separator + 1).toLowerCase();
-              const conflictingSuffixOption = mergedModels
-                .filter(
-                  (entry) =>
-                    matchesRemoteSlug(entry, family) ||
-                    matchesRemoteModel(entry, family) ||
-                    matchesRemoteModel(entry, model),
-                )
+            let conflictingSuffixOption: MergedRemoteOption | undefined;
+            if (legacyAntigravityResolution !== undefined) {
+              const suffixLower = legacyAntigravityResolution.suffix.toLowerCase();
+              const candidateEntries = [
+                legacyAntigravityResolution.base,
+                ...(advertisedRemoteModel !== undefined ? [advertisedRemoteModel] : []),
+              ];
+              conflictingSuffixOption = candidateEntries
                 .flatMap((entry) => entry.options ?? [])
                 .find(
                   (option) =>
@@ -674,10 +718,57 @@ const make = Effect.gen(function* () {
                       (value) => typeof value === "string" && value.toLowerCase() === suffixLower,
                     ),
                 );
-              if (conflictingSuffixOption !== undefined) {
-                identityIncomplete = true;
-                incompleteDetail = `Remote capabilities reported conflicting role metadata for option "${conflictingSuffixOption.id}"`;
+            } else {
+              const suffixSeeds =
+                canonicalSlug.toLowerCase() === model.toLowerCase()
+                  ? [canonicalSlug]
+                  : [canonicalSlug, model];
+              for (const seed of suffixSeeds) {
+                const lowerSeed = seed.toLowerCase();
+                const longestPrefixMatch = mergedModels
+                  .filter((entry) => lowerSeed.startsWith(`${entry.id.toLowerCase()}-`))
+                  .toSorted((left, right) => right.id.length - left.id.length)[0];
+                if (longestPrefixMatch !== undefined) {
+                  const derivedSuffixLower = seed
+                    .slice(longestPrefixMatch.id.length + 1)
+                    .toLowerCase();
+                  conflictingSuffixOption = (longestPrefixMatch.options ?? []).find(
+                    (option) =>
+                      option.roleConflict === true &&
+                      option.values.some(
+                        (value) =>
+                          typeof value === "string" && value.toLowerCase() === derivedSuffixLower,
+                      ),
+                  );
+                  if (conflictingSuffixOption !== undefined) break;
+                }
+                const separator = seed.lastIndexOf("-");
+                if (separator > 0) {
+                  const family = seed.slice(0, separator);
+                  const suffixLower = seed.slice(separator + 1).toLowerCase();
+                  conflictingSuffixOption = mergedModels
+                    .filter(
+                      (entry) =>
+                        matchesRemoteSlug(entry, family) ||
+                        matchesRemoteModel(entry, family) ||
+                        matchesRemoteModel(entry, seed),
+                    )
+                    .flatMap((entry) => entry.options ?? [])
+                    .find(
+                      (option) =>
+                        option.roleConflict === true &&
+                        option.values.some(
+                          (value) =>
+                            typeof value === "string" && value.toLowerCase() === suffixLower,
+                        ),
+                    );
+                  if (conflictingSuffixOption !== undefined) break;
+                }
               }
+            }
+            if (conflictingSuffixOption !== undefined) {
+              identityIncomplete = true;
+              incompleteDetail = `Remote capabilities reported conflicting role metadata for option "${conflictingSuffixOption.id}"`;
             }
             if (!identityIncomplete && options !== undefined && options.length > 0) {
               const stringOptions = options.filter(

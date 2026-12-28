@@ -4821,3 +4821,384 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "remote delegation merges case-equivalent model entries with conflicting option roles regardless of order",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-case-order-conflict-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "Model-X",
+              name: "Model X Primary",
+              aliases: ["model-x-alias"],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let entryOrder: "ab" | "ba" = "ab";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const entryA = {
+                id: "Model-X",
+                label: "Label Alpha",
+                aliases: ["model-x-alias"],
+                options: [{ id: "depth_mode", values: ["high"], role: "reasoning" as const }],
+              };
+              const entryB = {
+                id: "model-x",
+                label: "Label Beta",
+                aliases: ["model-x-alias"],
+                options: [{ id: "depth_mode", values: ["high"], role: "none" as const }],
+              };
+              const models =
+                entryOrder === "ab"
+                  ? isSearch
+                    ? [entryB]
+                    : [entryA]
+                  : isSearch
+                    ? [entryA]
+                    : [entryB];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-case-order-conflict-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          const result = yield* a.call("delegate_task", {
+            task: `Must fail closed in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "model-x-alias",
+              options: [{ id: "depth_mode", value: "high" }],
+            },
+          });
+          expect(result.isError).toBe(true);
+          expect(JSON.stringify(result.content)).toContain("capability_denied");
+          expect(JSON.stringify(result.content)).toContain("conflicting role metadata");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation checks full derived multi-part suffix for legacy antigravity variants and their aliases",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-multipart-suffix-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-a",
+              name: "Family A",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "high", label: "High" },
+                      { id: "very-high", label: "Very High" },
+                    ],
+                  },
+                ],
+              },
+            },
+            {
+              slug: "family-a-very-high",
+              name: "Family A Very High",
+              aliases: ["family-a-max-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let conflictedValue: "very-high" | "high" = "very-high";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const baseModelEntry = {
+                id: "family-a",
+                label: "Family A",
+                options: [
+                  {
+                    id: "depth_mode",
+                    values: [conflictedValue],
+                    role: isSearch ? ("reasoning" as const) : ("none" as const),
+                  },
+                ],
+              };
+              const variantModelEntry = {
+                id: "family-a-very-high",
+                label: "Family A Very High",
+                aliases: ["family-a-max-alias"],
+              };
+              const models =
+                isSearch && input.search === "family-a"
+                  ? [baseModelEntry]
+                  : [baseModelEntry, variantModelEntry];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: isSearch ? 0 : 1,
+                        catalogFiltered: !isSearch,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-multipart-suffix-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-unrelated",
+                effect: "deny",
+                reason: "Unrelated model is blocked.",
+                modelPatterns: ["unrelated-model"],
+              },
+            ],
+          },
+        });
+        for (const requestedModel of ["family-a-very-high", "family-a-max-alias"]) {
+          const denied = yield* a.call("delegate_task", {
+            task: `Must fail closed on multi-part suffix conflict for ${requestedModel}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: requestedModel,
+            },
+          });
+          expect(denied.isError).toBe(true);
+          expect(JSON.stringify(denied.content)).toContain("capability_denied");
+          expect(JSON.stringify(denied.content)).toContain("conflicting role metadata");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+        conflictedValue = "high";
+        const allowedPartialMismatch = yield* a.call("delegate_task", {
+          task: "Conflict on partial suffix high must not block family-a-very-high.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-a-max-alias",
+          },
+        });
+        expect(allowedPartialMismatch.isError).toBe(false);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation stops prefix lookup once the canonical legacy antigravity base family is confirmed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-prefix-stop-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "family-a",
+              name: "Family A",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "family-a-very-high",
+              name: "Family A Very High",
+              aliases: ["family-a-max-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const searches: Array<string> = [];
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const search =
+                typeof input.search === "string" && input.search.length > 0
+                  ? input.search
+                  : undefined;
+              if (search !== undefined) {
+                searches.push(search);
+              }
+              const variantEntry = {
+                id: "family-a-very-high",
+                label: "Family A Very High",
+                aliases: ["family-a-max-alias"],
+              };
+              const baseEntry = {
+                id: "family-a",
+                label: "Family A",
+              };
+              const isAliasPrefix = search === "family-a-max";
+              const models =
+                search === "family-a"
+                  ? [baseEntry]
+                  : search === "family-a-very"
+                    ? []
+                    : [variantEntry];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: search === undefined ? 1 : 0,
+                        catalogFiltered: isAliasPrefix,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-prefix-stop-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-unrelated",
+                effect: "deny",
+                reason: "Unrelated model is blocked.",
+                modelPatterns: ["unrelated-model"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Stop prefix search once canonical legacy base family-a is confirmed.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "family-a-max-alias",
+          },
+        });
+        expect(allowed.isError).toBe(false);
+        expect(searches).toContain("family-a-very");
+        expect(searches).toContain("family-a");
+        expect(searches).not.toContain("family-a-max");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

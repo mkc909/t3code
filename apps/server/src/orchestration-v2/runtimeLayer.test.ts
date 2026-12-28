@@ -16102,5 +16102,359 @@ it.layer(layerScheduledPrelaunchPolicyTest)(
           assert.deepEqual(after.thread.modelSelection, modelA);
         }),
     );
+
+    const runParkedPromoteScenario = (input: {
+      readonly threadId: ThreadId;
+      readonly title: string;
+      readonly targetSelection: ModelSelection;
+      readonly queuedSelection: ModelSelection;
+      readonly expectedEvent: "cancelled" | "held";
+      readonly transition?: "restart_session" | "apply_on_next_turn";
+      readonly enableAlternate?: boolean;
+    }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        if (input.enableAlternate) {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const original = yield* settings.getSettings;
+          yield* Effect.addFinalizer(() =>
+            settings
+              .updateSettings({ providerInstances: original.providerInstances })
+              .pipe(Effect.ignore),
+          );
+          yield* settings.updateSettings({
+            providerInstances: {
+              ...original.providerInstances,
+              [alternateInstanceId]: { driver: "codex", enabled: true },
+            },
+          });
+        }
+        if (input.transition !== undefined) {
+          const transitionSpy = vi
+            .spyOn(orchestrationAdapter, "planSelectionTransition")
+            .mockImplementation(() => Effect.succeed({ type: input.transition! }));
+          yield* Effect.addFinalizer(() => Effect.sync(() => transitionSpy.mockRestore()));
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${input.threadId}:create`),
+          threadId: input.threadId,
+          projectId: scheduledPrelaunchPolicyProjectId,
+          title: input.title,
+          modelSelection: input.targetSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${input.threadId}:active`),
+          threadId: input.threadId,
+          messageId: MessageId.make(`${input.threadId}:active`),
+          text: "Preparing denied turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make(`${input.threadId}:queued`),
+          threadId: input.threadId,
+          messageId: MessageId.make(`${input.threadId}:queued`),
+          modelSelection: input.queuedSelection,
+          text: "Queued MCP replacement",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const before = yield* orchestrator.getThreadProjection(input.threadId);
+        const activeRun = before.runs.find((run) => run.status !== "queued")!;
+        const queuedRun = before.runs.find((run) => run.status === "queued")!;
+        assert.equal(activeRun.status, "starting");
+        yield* orchestrator.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make(`${input.threadId}:park`),
+          threadId: input.threadId,
+          queuedRunId: queuedRun.id,
+          targetRunId: activeRun.id,
+        });
+        const parked = yield* orchestrator.getThreadProjection(input.threadId);
+        assert.equal(
+          parked.runs.find((run) => run.id === queuedRun.id)?.steerWhenReadyRunId,
+          activeRun.id,
+        );
+        const providerThread = parked.providerThreads.find(
+          (candidate) => candidate.id === activeRun.providerThreadId,
+        )!;
+        const now = yield* DateTime.now;
+        const providerSession = {
+          id: providerThread.providerSessionId!,
+          driver,
+          providerInstanceId: input.targetSelection.instanceId,
+          status: "running" as const,
+          cwd: process.cwd(),
+          model: input.targetSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        };
+        const sessionSpy = vi.spyOn(sessions, "get").mockImplementation((id) =>
+          Effect.succeed(
+            id === providerSession.id
+              ? Option.some({
+                  providerSession,
+                } as ProviderAdapter.ProviderAdapterV2SessionRuntime)
+              : Option.none(),
+          ),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+        const afterSeq = yield* eventSink.latestSequence();
+        const done = yield* Deferred.make<void>();
+        const watcher = yield* eventSink
+          .stream({ afterSequence: afterSeq, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.threadId === input.threadId &&
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === queuedRun.id &&
+                (input.expectedEvent === "cancelled"
+                  ? stored.event.payload.status === "cancelled"
+                  : stored.event.payload.queueHeld === true),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.ensuring(Deferred.succeed(done, undefined)),
+            Effect.forkScoped,
+          );
+        yield* eventSink.write({
+          commandId: CommandId.make(`${input.threadId}:running`),
+          events: [
+            {
+              id: EventId.make(`${input.threadId}:run-running`),
+              type: "run.updated",
+              threadId: input.threadId,
+              runId: activeRun.id,
+              occurredAt: now,
+              payload: { ...activeRun, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make(`${input.threadId}:session-attached`),
+              type: "provider-session.attached",
+              threadId: input.threadId,
+              occurredAt: now,
+              payload: providerSession,
+            },
+          ],
+        });
+        yield* eventSink.write({
+          commandId: CommandId.make(`${input.threadId}:turn-ready`),
+          events: [
+            {
+              id: EventId.make(`${input.threadId}:turn-running`),
+              type: "provider-turn.updated",
+              threadId: input.threadId,
+              runId: activeRun.id,
+              occurredAt: now,
+              payload: {
+                id: ProviderTurnId.make(`${input.threadId}:turn`),
+                providerThreadId: providerThread.id,
+                nodeId: activeRun.rootNodeId!,
+                runAttemptId: activeRun.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running" as const,
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        yield* Deferred.await(done);
+        yield* Fiber.join(watcher);
+        const after = yield* orchestrator.getThreadProjection(input.threadId);
+        const deferredCmd = CommandId.make(
+          `command:deferred-steer:${queuedRun.id}:${activeRun.id}:${activeRun.activeAttemptId}`,
+        );
+        return { after, queuedRun, deferredEffects: yield* outbox.listByCommandId(deferredCmd) };
+      });
+
+    it.effect(
+      "parks and promotes cross-provider replacement onto allowed provider B when parked target on provider A is denied",
+      () =>
+        Effect.gen(function* () {
+          const allowedReplacement = {
+            instanceId: alternateInstanceId,
+            model: "allowed-provider-b-model",
+          } satisfies ModelSelection;
+          const result = yield* runParkedPromoteScenario({
+            threadId: ThreadId.make("mcp-policy-parked-cross-provider-promote"),
+            title: "Parked cross-provider promote",
+            targetSelection: { instanceId: modelSelection.instanceId, model: "blocked-model" },
+            queuedSelection: allowedReplacement,
+            expectedEvent: "cancelled",
+            enableAlternate: true,
+          });
+          assert.equal(
+            result.after.runs.find((run) => run.id === result.queuedRun.id)?.status,
+            "cancelled",
+          );
+          assert.deepEqual(result.after.thread.modelSelection, allowedReplacement);
+        }),
+    );
+
+    it.effect(
+      "defers same-provider parked target check and restarts when planSelectionTransition returns restart_session",
+      () =>
+        Effect.gen(function* () {
+          const allowedReplacement = {
+            instanceId: modelSelection.instanceId,
+            model: "allowed-restart-model",
+          } satisfies ModelSelection;
+          const result = yield* runParkedPromoteScenario({
+            threadId: ThreadId.make("mcp-policy-parked-same-provider-restart"),
+            title: "Parked same-provider restart promote",
+            targetSelection: { instanceId: modelSelection.instanceId, model: "blocked-model" },
+            queuedSelection: allowedReplacement,
+            expectedEvent: "cancelled",
+            transition: "restart_session",
+          });
+          assert.equal(
+            result.after.runs.find((run) => run.id === result.queuedRun.id)?.status,
+            "cancelled",
+          );
+          assert.deepEqual(result.after.thread.modelSelection, allowedReplacement);
+        }),
+    );
+
+    it.effect(
+      "defers same-provider parked target check and holds queue when planSelectionTransition returns apply_on_next_turn",
+      () =>
+        Effect.gen(function* () {
+          const result = yield* runParkedPromoteScenario({
+            threadId: ThreadId.make("mcp-policy-parked-same-provider-next-turn"),
+            title: "Parked same-provider apply_on_next_turn hold",
+            targetSelection: { instanceId: modelSelection.instanceId, model: "blocked-model" },
+            queuedSelection: {
+              instanceId: modelSelection.instanceId,
+              model: "allowed-next-turn-model",
+            },
+            expectedEvent: "held",
+            transition: "apply_on_next_turn",
+          });
+          const queuedAfter = result.after.runs.find((run) => run.id === result.queuedRun.id);
+          assert.equal(queuedAfter?.status, "queued");
+          assert.isTrue(queuedAfter?.queueHeld);
+          assert.isUndefined(queuedAfter?.steerWhenReadyRunId);
+          assert.lengthOf(result.deferredEffects, 0);
+        }),
+    );
+
+    it.effect(
+      "refuses parked promotion immediately when both preparing target and queued replacement are denied",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const originalPolicy = (yield* settings.getSettings).orchestrationPrelaunchPolicy;
+          yield* Effect.addFinalizer(() =>
+            settings
+              .updateSettings({ orchestrationPrelaunchPolicy: originalPolicy })
+              .pipe(Effect.ignore),
+          );
+          const deniedTarget = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+          const deniedLater = {
+            instanceId: modelSelection.instanceId,
+            model: "parked-denied-model-b",
+          } satisfies ModelSelection;
+          const threadId = ThreadId.make("mcp-policy-parked-both-denied");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "Parked both denied",
+            modelSelection: deniedTarget,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "Preparing denied turn",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:queued`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued`),
+            modelSelection: deniedLater,
+            text: "Queued MCP message denied before park",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              ...originalPolicy,
+              version: "2",
+              rules: [
+                ...originalPolicy.rules,
+                {
+                  id: "deny-parked-model-b",
+                  effect: "deny",
+                  reason: "Parked replacement model B blocked by updated owner policy.",
+                  modelPatterns: [deniedLater.model],
+                },
+              ],
+            },
+          });
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const activeRun = before.runs.find((run) => run.status !== "queued")!;
+          const queuedRun = before.runs.find((run) => run.status === "queued")!;
+          assert.equal(activeRun.status, "starting");
+          const parkCmd = CommandId.make(`${threadId}:park-denied`);
+          const failure = yield* orchestrator
+            .dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: parkCmd,
+              threadId,
+              queuedRunId: queuedRun.id,
+              targetRunId: activeRun.id,
+            })
+            .pipe(Effect.flip);
+          assert.equal(failure._tag, "OrchestratorDispatchError");
+          assert.include(String(failure.cause), "[owner-policy]");
+          assert.lengthOf(yield* outbox.listByCommandId(parkCmd), 0);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const queuedAfter = after.runs.find((run) => run.id === queuedRun.id);
+          assert.equal(queuedAfter?.status, "queued");
+          assert.isUndefined(queuedAfter?.steerWhenReadyRunId);
+        }),
+    );
   },
 );
