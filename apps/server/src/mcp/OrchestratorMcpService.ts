@@ -131,6 +131,7 @@ import {
   evaluatePrelaunchPolicy,
   evaluateSeatPrelaunchPolicy,
   extractPrelaunchPolicyDenialMessage,
+  findAdvertisedProviderModel,
   formatAllModelsBlockedConstraint,
   formatPrelaunchPolicyDenial,
   logPrelaunchPolicyWarningIfStale,
@@ -458,10 +459,7 @@ function capabilityModelOption(descriptor: ProviderOptionDescriptor): Orchestrat
 }
 
 const advertisedModel = (provider: ServerProvider, model: string) =>
-  provider.models.find((candidate) => candidate.slug === model) ??
-  provider.models.find((candidate) =>
-    candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
-  );
+  findAdvertisedProviderModel(provider, model);
 
 /** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
 function antigravitySuffixedModel(provider: ServerProvider, model: string) {
@@ -470,13 +468,19 @@ function antigravitySuffixedModel(provider: ServerProvider, model: string) {
   if (separator === -1) return;
   const family = model.slice(0, separator);
   const value = model.slice(separator + 1);
-  const thinking = provider.models
-    .find((candidate) => candidate.slug === family)
-    ?.capabilities?.optionDescriptors?.find(
-      (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
-    );
-  if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
-    return { model: family, thinking: { id: thinking.id, value } };
+  const lowerFamily = family.toLowerCase();
+  const familyModel =
+    provider.models.find((candidate) => candidate.slug === family) ??
+    provider.models.find((candidate) => candidate.slug.toLowerCase() === lowerFamily);
+  const thinking = familyModel?.capabilities?.optionDescriptors?.find(
+    (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
+  );
+  if (
+    familyModel !== undefined &&
+    thinking?.type === "select" &&
+    thinking.options.some((choice) => choice.id === value)
+  ) {
+    return { model: familyModel.slug, thinking: { id: thinking.id, value } };
   }
 }
 

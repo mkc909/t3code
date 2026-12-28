@@ -5356,6 +5356,145 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "shares case-insensitive slug precedence between local target validation, option lookup, and policy evaluation",
+    () =>
+      Effect.gen(function* () {
+        const commands: Array<{ readonly modelSelection?: unknown }> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: codexInstanceId,
+          model: "model-x",
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as { readonly modelSelection?: unknown });
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "1",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-model-y",
+                  effect: "deny",
+                  reason: "Model Y is blocked.",
+                  modelPatterns: ["model-y"],
+                },
+              ],
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+              }),
+              models: [
+                {
+                  slug: "Model-X",
+                  name: "Model X",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [{ id: "optX", label: "Opt X", type: "boolean" }],
+                  },
+                },
+                {
+                  slug: "model-y",
+                  name: "Model Y",
+                  aliases: ["model-x"],
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [{ id: "optY", label: "Opt Y", type: "boolean" }],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          const wrongOptionError = yield* service
+            .delegateTask(scope, {
+              task: "optY belongs to model-y, not Model-X.",
+              target: yield* decodeTarget({ model: "model-x", options: { optY: true } }),
+              mode: "async",
+            })
+            .pipe(Effect.flip);
+          assert.equal(wrongOptionError.code, "invalid_request");
+          assert.include(wrongOptionError.message, "Unknown option optY");
+          assert.equal(commands.length, 0);
+
+          const allowed = yield* service.delegateTask(scope, {
+            task: "optX belongs to Model-X and must not hit deny-model-y.",
+            target: yield* decodeTarget({ model: "model-x", options: { optX: true } }),
+            mode: "async",
+          });
+          assert.equal(allowed.status, "running");
+          assert.equal(commands.length, 1);
+
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "local-collision-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-model-x",
+                  effect: "deny",
+                  reason: "Model X is blocked.",
+                  modelPatterns: ["Model-X"],
+                },
+              ],
+            },
+          });
+          const denied = yield* service
+            .delegateTask(scope, {
+              task: "Denying Model-X must reject case-variant model-x.",
+              target: yield* decodeTarget({ model: "model-x", options: { optX: true } }),
+              mode: "async",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "capability_denied");
+          assert.include(denied.message, "deny-model-x");
+          assert.equal(commands.length, 1);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
+      }),
+  );
+
+  it.effect(
     "reports the dispatch cause instead of the generic wrapper when interrupting fails",
     () =>
       Effect.gen(function* () {

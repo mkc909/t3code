@@ -5244,10 +5244,15 @@ it.effect(
         >([]);
         const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
         let entryOrder: "ab" | "ba" = "ab";
+        let splitSearch = false;
+        let searchCalls = 0;
         const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
           next().pipe(
             Effect.map((capabilities) => {
               const isSearch = typeof input.search === "string" && input.search.length > 0;
+              if (isSearch) {
+                searchCalls += 1;
+              }
               const entryA = {
                 id: "Model-X",
                 label: "Shared Label",
@@ -5262,14 +5267,17 @@ it.effect(
                 label: "Model Y",
                 aliases: ["Shared Label"],
               };
-              const models =
-                entryOrder === "ab"
+              const models = splitSearch
+                ? entryOrder === "ab"
                   ? isSearch
                     ? [entryB, modelY]
-                    : [entryA, entryB, modelY]
+                    : [entryA, modelY]
                   : isSearch
                     ? [entryA, modelY]
-                    : [entryB, entryA, modelY];
+                    : [entryB, modelY]
+                : entryOrder === "ab"
+                  ? [entryA, entryB, modelY]
+                  : [entryB, entryA, modelY];
               return {
                 ...capabilities,
                 providers: capabilities.providers.map((provider) =>
@@ -5277,7 +5285,7 @@ it.effect(
                     ? provider
                     : {
                         ...provider,
-                        omittedModels: 0,
+                        omittedModels: splitSearch && !isSearch ? 1 : 0,
                         catalogFiltered: false,
                         models,
                       },
@@ -5307,6 +5315,7 @@ it.effect(
             },
           });
 
+        splitSearch = false;
         for (const order of ["ab", "ba"] as const) {
           entryOrder = order;
           yield* setDenyPattern("deny-model-y", "model-y");
@@ -5342,6 +5351,44 @@ it.effect(
           }
         }
 
+        splitSearch = true;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          const searchOnlyLabel = order === "ab" ? "Alt Label" : "Shared Label";
+          searchCalls = 0;
+          yield* setDenyPattern("deny-search-label", searchOnlyLabel);
+          const searchLabelDenied = yield* a.call("delegate_task", {
+            task: `Search-only secondary label ${searchOnlyLabel} must deny x-alias in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "x-alias",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(searchLabelDenied.isError).toBe(true);
+          expect(JSON.stringify(searchLabelDenied.content)).toContain("deny-search-label");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+
+          searchCalls = 0;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const sharedSearchDenied = yield* a.call("delegate_task", {
+            task: `Shared Label must stay on model-y during split search in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Shared Label",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(sharedSearchDenied.isError).toBe(true);
+          expect(JSON.stringify(sharedSearchDenied.content)).toContain("deny-model-y");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+
+        splitSearch = false;
         for (const order of ["ab", "ba"] as const) {
           entryOrder = order;
           yield* setDenyPattern("deny-model-y", "model-y");
@@ -5355,6 +5402,24 @@ it.effect(
             },
           });
           expect(xAllowed.isError, JSON.stringify(xAllowed.content)).toBe(false);
+        }
+
+        splitSearch = true;
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          searchCalls = 0;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const xAliasAllowed = yield* a.call("delegate_task", {
+            task: `x-alias must remain allowed during split search when only model-y is denied in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "x-alias",
+            },
+          });
+          expect(searchCalls).toBeGreaterThan(0);
+          expect(xAliasAllowed.isError, JSON.stringify(xAliasAllowed.content)).toBe(false);
         }
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

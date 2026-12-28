@@ -158,16 +158,19 @@ export type PrelaunchPolicyProviderSummary = {
   readonly models: ReadonlyArray<ProviderModelSummary>;
 };
 
-function findAdvertisedProviderModel(
-  provider: PrelaunchPolicyProviderSummary | undefined,
-  model: string,
-) {
+export function findAdvertisedProviderModel<
+  T extends {
+    readonly slug: string;
+    readonly aliases?: ReadonlyArray<string> | undefined;
+  },
+>(provider: { readonly models: ReadonlyArray<T> } | undefined, model: string): T | undefined {
   if (provider === undefined) return undefined;
+  const lowerModel = model.toLowerCase();
   return (
     provider.models.find((candidate) => candidate.slug === model) ??
-    provider.models.find((candidate) => candidate.slug.toLowerCase() === model.toLowerCase()) ??
+    provider.models.find((candidate) => candidate.slug.toLowerCase() === lowerModel) ??
     provider.models.find((candidate) =>
-      candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
+      candidate.aliases?.some((alias) => alias.toLowerCase() === lowerModel),
     )
   );
 }
