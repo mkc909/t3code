@@ -92,6 +92,7 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(ServerSettings.layerTest()),
   // Tool analytics read the registry whenever one is present.
   Layer.provide(
     Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -939,6 +940,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
@@ -1113,6 +1115,124 @@ it.effect("only a full-access client may change a thread's own agent mode", () =
   ),
 );
 
+it.effect("t3_thread_configure blocks switching a thread to a policy-denied target", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const dispatchedModels: Array<unknown> = [];
+    const configure = (model: string) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "policy-thread",
+            modelSelection: { instanceId: "seat-alpha", model },
+          },
+        })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: ThreadId.make("policy-thread"),
+                  projectId: ProjectId.make("project-1"),
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("policy-thread"),
+                    projectId: ProjectId.make("project-1"),
+                    providerInstanceId: ProviderInstanceId.make("seat-alpha"),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("seat-alpha"),
+                      model: "allowed-alt",
+                    },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never),
+              dispatch: (command: { readonly modelSelection?: unknown }) =>
+                Effect.sync(() => {
+                  dispatchedModels.push(command.modelSelection);
+                  return { sequence: 1 } as never;
+                }),
+            } as never),
+          ),
+        );
+
+    const denied = yield* configure("blocked-sonnet");
+    expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
+    expect(dispatchedModels).toEqual([]);
+
+    const allowed = yield* configure("allowed-alt");
+    expect(allowed.isError).toBe(false);
+    expect(dispatchedModels).toHaveLength(1);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(
+          ServerSettings.layerTest({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "cfg-pol",
+              version: "1",
+              approvalRef: "APR-CFG",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-sonnet",
+                  effect: "deny",
+                  reason: "Blocked fixture model.",
+                  modelPatterns: ["*sonnet*"],
+                },
+              ],
+            },
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              {
+                instanceId: ProviderInstanceId.make("seat-alpha"),
+                driver: ProviderDriverKind.make("codex"),
+                enabled: true,
+                installed: true,
+                version: "test",
+                status: "ready",
+                auth: { status: "authenticated" },
+                checkedAt: "2026-12-27T00:00:00.000Z",
+                models: [
+                  { slug: "blocked-sonnet", name: "Blocked", isCustom: false, capabilities: null },
+                  { slug: "allowed-alt", name: "Allowed", isCustom: false, capabilities: null },
+                ],
+                slashCommands: [],
+                skills: [],
+              },
+            ]),
+          }),
+        ),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
+
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1257,6 +1377,7 @@ it.effect.each([
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
@@ -1297,6 +1418,7 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),

@@ -32,6 +32,7 @@ import {
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
   type OrchestratorMcpTarget,
+  type OrchestratorMcpTaskRole,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
@@ -123,6 +124,18 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  collectModelCandidates,
+  collectProviderModelAliases,
+  evaluateCatalogModelPrelaunchPolicy,
+  evaluatePrelaunchPolicy,
+  evaluateSeatPrelaunchPolicy,
+  formatAllModelsBlockedConstraint,
+  formatPrelaunchPolicyDenial,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+  type PrelaunchPolicyDenial,
+} from "./OrchestrationPrelaunchPolicy.ts";
 import {
   clientModeCeiling,
   type McpInvocationScope,
@@ -1706,14 +1719,27 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly role?: OrchestratorMcpTaskRole | undefined;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
     readonly skipAgentModeRefusal?: boolean;
+    /** Receipt replays bypass current prelaunch policy because they start no new work. */
+    readonly skipPrelaunchPolicy?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+    const prelaunchPolicy =
+      input.skipPrelaunchPolicy === true
+        ? undefined
+        : (yield* serverSettings.getSettings.pipe(
+            Effect.mapError(() =>
+              failure("orchestration_error", "Unable to read server settings."),
+            ),
+          )).orchestrationPrelaunchPolicy;
+    const nowMs =
+      input.skipPrelaunchPolicy === true ? undefined : DateTime.toEpochMillis(yield* DateTime.now);
     let instanceId = requestedInstanceId;
 
     if (instanceId === undefined && requestedDriver !== undefined) {
@@ -1738,6 +1764,8 @@ const make = Effect.gen(function* () {
         ...(inheritedCandidate === undefined ? [] : [inheritedCandidate]),
         ...healthyCandidates.filter((candidate) => candidate !== inheritedCandidate),
       ];
+      let enabledHealthyCount = 0;
+      let firstPolicyDenial: PrelaunchPolicyDenial | undefined;
       for (const candidate of orderedCandidates) {
         const enabledForProject =
           input.skipProjectEnablementFilter === true ||
@@ -1745,12 +1773,105 @@ const make = Effect.gen(function* () {
             projectId: input.parent.thread.projectId,
             instanceId: candidate.instanceId,
           }));
-        if (enabledForProject) {
-          instanceId = candidate.instanceId;
-          break;
+        if (!enabledForProject) continue;
+        enabledHealthyCount += 1;
+        if (prelaunchPolicy !== undefined && nowMs !== undefined) {
+          const seatDecision = evaluateSeatPrelaunchPolicy({
+            policy: prelaunchPolicy,
+            nowMs,
+            target: {
+              driverKind: candidate.driver,
+              providerInstanceId: candidate.instanceId,
+              role: input.role,
+              projectId: input.parent.thread.projectId,
+            },
+          });
+          if (!seatDecision.allowed) {
+            firstPolicyDenial ??= seatDecision;
+            continue;
+          }
+          const requestedModel = input.target?.model;
+          if (requestedModel !== undefined) {
+            const antigravityTarget = antigravitySuffixedModel(candidate, requestedModel);
+            const modelDecision = evaluatePrelaunchPolicy({
+              policy: prelaunchPolicy,
+              nowMs,
+              target: {
+                driverKind: candidate.driver,
+                providerInstanceId: candidate.instanceId,
+                model: antigravityTarget?.model ?? requestedModel,
+                modelAliases: collectProviderModelAliases({
+                  provider: candidate,
+                  model: requestedModel,
+                  extraValues: [antigravityTarget?.model],
+                }),
+                role: input.role,
+                projectId: input.parent.thread.projectId,
+              },
+            });
+            if (!modelDecision.allowed) {
+              firstPolicyDenial ??= modelDecision;
+              continue;
+            }
+          } else if (candidate.instanceId === input.parent.thread.modelSelection.instanceId) {
+            const inheritedModel = input.parent.thread.modelSelection.model;
+            const modelDecision = evaluatePrelaunchPolicy({
+              policy: prelaunchPolicy,
+              nowMs,
+              target: {
+                driverKind: candidate.driver,
+                providerInstanceId: candidate.instanceId,
+                model: inheritedModel,
+                modelAliases: collectProviderModelAliases({
+                  provider: candidate,
+                  model: inheritedModel,
+                }),
+                role: input.role,
+                projectId: input.parent.thread.projectId,
+              },
+            });
+            if (!modelDecision.allowed) {
+              firstPolicyDenial ??= modelDecision;
+              continue;
+            }
+          } else if (candidate.models.length > 0) {
+            let firstDeniedModel: PrelaunchPolicyDenial | undefined;
+            let allowedModelFound = false;
+            for (const candidateModel of candidate.models) {
+              const modelDecision = evaluatePrelaunchPolicy({
+                policy: prelaunchPolicy,
+                nowMs,
+                target: {
+                  driverKind: candidate.driver,
+                  providerInstanceId: candidate.instanceId,
+                  model: candidateModel.slug,
+                  modelAliases: collectProviderModelAliases({
+                    provider: candidate,
+                    model: candidateModel.slug,
+                  }),
+                  role: input.role,
+                  projectId: input.parent.thread.projectId,
+                },
+              });
+              if (modelDecision.allowed) {
+                allowedModelFound = true;
+                break;
+              }
+              firstDeniedModel ??= modelDecision;
+            }
+            if (!allowedModelFound && firstDeniedModel !== undefined) {
+              firstPolicyDenial ??= firstDeniedModel;
+              continue;
+            }
+          }
         }
+        instanceId = candidate.instanceId;
+        break;
       }
       if (instanceId === undefined) {
+        if (enabledHealthyCount > 0 && firstPolicyDenial !== undefined) {
+          return yield* prelaunchPolicyFailure(firstPolicyDenial);
+        }
         return yield* failure(
           "provider_unavailable",
           healthyCandidates.length === 0
@@ -1789,12 +1910,46 @@ const make = Effect.gen(function* () {
     const requestedModel = input.target?.model;
     const antigravityTarget =
       requestedModel === undefined ? undefined : antigravitySuffixedModel(provider, requestedModel);
+    let fallbackModel: string | undefined = provider.models[0]?.slug;
+    if (
+      requestedModel === undefined &&
+      instanceId !== inheritedSelection.instanceId &&
+      prelaunchPolicy !== undefined &&
+      nowMs !== undefined &&
+      provider.models.length > 0
+    ) {
+      fallbackModel = undefined;
+      let firstModelDenial: PrelaunchPolicyDenial | undefined;
+      for (const candidateModel of provider.models) {
+        const modelDecision = evaluatePrelaunchPolicy({
+          policy: prelaunchPolicy,
+          nowMs,
+          target: {
+            driverKind: provider.driver,
+            providerInstanceId: provider.instanceId,
+            model: candidateModel.slug,
+            modelAliases: collectProviderModelAliases({
+              provider,
+              model: candidateModel.slug,
+            }),
+            role: input.role,
+            projectId: input.parent.thread.projectId,
+          },
+        });
+        if (modelDecision.allowed) {
+          fallbackModel = candidateModel.slug;
+          break;
+        }
+        firstModelDenial ??= modelDecision;
+      }
+      if (fallbackModel === undefined && firstModelDenial !== undefined) {
+        return yield* prelaunchPolicyFailure(firstModelDenial);
+      }
+    }
     const model =
       antigravityTarget?.model ??
       requestedModel ??
-      (instanceId === inheritedSelection.instanceId
-        ? inheritedSelection.model
-        : provider.models[0]?.slug);
+      (instanceId === inheritedSelection.instanceId ? inheritedSelection.model : fallbackModel);
     if (model === undefined) {
       return yield* failure(
         "model_unavailable",
@@ -1841,6 +1996,30 @@ const make = Effect.gen(function* () {
         selections.set(selection.id, selection);
       }
       options = [...selections.values()];
+    }
+    if (prelaunchPolicy !== undefined && nowMs !== undefined) {
+      const decision = evaluatePrelaunchPolicy({
+        policy: prelaunchPolicy,
+        nowMs,
+        target: {
+          driverKind: provider.driver,
+          providerInstanceId: provider.instanceId,
+          model,
+          modelAliases: collectModelCandidates(
+            requestedModel,
+            model,
+            antigravityTarget?.model,
+            advertised?.slug,
+            advertised?.name,
+            ...(advertised?.aliases ?? []),
+          ),
+          role: input.role,
+          projectId: input.parent.thread.projectId,
+        },
+      });
+      if (!decision.allowed) {
+        return yield* prelaunchPolicyFailure(decision);
+      }
     }
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
@@ -2510,6 +2689,7 @@ const make = Effect.gen(function* () {
       };
       // A replayed key rewrites the task it created, which its user may since have raised or
       // rebound: that is an edit of the task as it now stands.
+      let isReplayedScheduledTask = false;
       if (commandId !== undefined) {
         const replayedId = ScheduledTaskService.scheduledTaskIdForCommand(commandId);
         const { tasks } = yield* scheduledTasks
@@ -2520,7 +2700,36 @@ const make = Effect.gen(function* () {
             ),
           );
         const replayed = tasks.find((candidate) => candidate.id === replayedId);
-        if (replayed !== undefined) yield* requireScheduledTaskWithinLimits(replayed, limits);
+        if (replayed !== undefined) {
+          isReplayedScheduledTask = true;
+          yield* requireScheduledTaskWithinLimits(replayed, limits);
+        }
+      }
+      if (!isReplayedScheduledTask) {
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        const providers = yield* loadProviders;
+        const provider = providers.find(
+          (candidate) => candidate.instanceId === modelSelection.instanceId,
+        );
+        const decision = evaluatePrelaunchPolicy({
+          policy: settings.orchestrationPrelaunchPolicy,
+          nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+          target: {
+            driverKind: resolveProviderDriverKind(provider, settings, modelSelection.instanceId),
+            providerInstanceId: modelSelection.instanceId,
+            model: modelSelection.model,
+            modelAliases: collectProviderModelAliases({
+              provider,
+              model: modelSelection.model,
+            }),
+            projectId,
+          },
+        });
+        if (!decision.allowed) {
+          return yield* prelaunchPolicyFailure(decision);
+        }
       }
       const { task } = yield* scheduledTasks
         .upsert(upsertInput)
@@ -2846,6 +3055,8 @@ const make = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
+      const prelaunchPolicy = settings.orchestrationPrelaunchPolicy;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
@@ -2871,12 +3082,53 @@ const make = Effect.gen(function* () {
               parent.thread.projectId,
               provider.instanceId,
             );
-          const constraints = providerConstraints(
+          const baseConstraints = providerConstraints(
             enabledForCaller ? provider : { ...provider, enabled: false },
             orchestrationCapableInstanceIds.has(provider.instanceId),
           );
+          const constraints = [...baseConstraints];
+          const seatDecision = evaluateSeatPrelaunchPolicy({
+            policy: prelaunchPolicy,
+            nowMs,
+            target: {
+              driverKind: provider.driver,
+              providerInstanceId: provider.instanceId,
+              projectId: parent?.thread.projectId,
+            },
+          });
+          if (!seatDecision.allowed) {
+            constraints.push(formatPrelaunchPolicyDenial(seatDecision));
+          }
+          const policyAllowedModels = provider.models.filter(
+            (model) =>
+              evaluateCatalogModelPrelaunchPolicy({
+                policy: prelaunchPolicy,
+                nowMs,
+                target: {
+                  driverKind: provider.driver,
+                  providerInstanceId: provider.instanceId,
+                  model: model.slug,
+                  modelAliases: collectModelCandidates(
+                    model.slug,
+                    model.name,
+                    ...(model.aliases ?? []),
+                  ),
+                  projectId: parent?.thread.projectId,
+                },
+              }).allowed,
+          );
+          if (
+            provider.models.length > 0 &&
+            policyAllowedModels.length === 0 &&
+            seatDecision.allowed
+          ) {
+            constraints.push(formatAllModelsBlockedConstraint(prelaunchPolicy));
+          }
           const { listed, omitted } = listCapabilityModels({
-            provider,
+            provider:
+              policyAllowedModels.length === provider.models.length
+                ? provider
+                : { ...provider, models: policyAllowedModels },
             preferences: settings.providerModelPreferences?.[provider.instanceId],
             searchTerms,
             isPinned: (model) =>
@@ -2976,8 +3228,10 @@ const make = Effect.gen(function* () {
         target: input.target,
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
+        role: input.role,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+        skipPrelaunchPolicy: isRetryOfAcceptedDelegation,
       });
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
@@ -3381,6 +3635,7 @@ const make = Effect.gen(function* () {
                 cwd,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
                 skipAgentModeRefusal: isRetryOfAcceptedCreation,
+                skipPrelaunchPolicy: isRetryOfAcceptedCreation,
               });
               const runtimeMode = yield* resolveRuntimeMode(
                 parent.thread.runtimeMode,

@@ -619,6 +619,63 @@ describe("settings mutation authorization", () => {
       }),
   );
 
+  it.effect(
+    "requires both access:write and providers:manage for orchestrationPrelaunchPolicy",
+    () =>
+      Effect.gen(function* () {
+        const policy = {
+          enabled: true,
+          policyId: "pol-auth",
+          version: "1",
+          onExpired: "fail_closed" as const,
+          rules: [],
+        };
+        const attempt = (scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
+          Effect.gen(function* () {
+            let handled = false;
+            const client = yield* RpcTest.makeClient(group).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+                    Effect.sync(() => {
+                      handled = true;
+                      return DEFAULT_SERVER_SETTINGS;
+                    }),
+                  ),
+                  RpcAuthorization.layer(scopes),
+                ),
+              ),
+            );
+            const result = yield* client[WS_METHODS.serverUpdateSettings]({
+              patch: { orchestrationPrelaunchPolicy: policy },
+            }).pipe(Effect.result);
+            return { result, handled };
+          });
+        const settingsOnly = yield* attempt([AuthSettingsWriteScope]);
+        expect(settingsOnly.handled).toBe(false);
+        expect(settingsOnly.result._tag).toBe("Failure");
+        const accessOnly = yield* attempt([AuthAccessWriteScope]);
+        expect(accessOnly.handled).toBe(false);
+        expect(accessOnly.result._tag).toBe("Failure");
+        if (accessOnly.result._tag === "Failure") {
+          expect(accessOnly.result.failure).toMatchObject({
+            requiredPermission: AuthProvidersManageScope,
+          });
+        }
+        const providersOnly = yield* attempt([AuthProvidersManageScope]);
+        expect(providersOnly.handled).toBe(false);
+        expect(providersOnly.result._tag).toBe("Failure");
+        if (providersOnly.result._tag === "Failure") {
+          expect(providersOnly.result.failure).toMatchObject({
+            requiredPermission: AuthAccessWriteScope,
+          });
+        }
+        const both = yield* attempt([AuthAccessWriteScope, AuthProvidersManageScope]);
+        expect(both.handled).toBe(true);
+        expect(both.result._tag).toBe("Success");
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("saving project scripts needs task operation as well as the settings grant", () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("project-1");

@@ -5403,6 +5403,457 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
   });
+
+  describe("orchestration prelaunch policy", () => {
+    const seatA = ProviderInstanceId.make("seat-alpha");
+    const seatB = ProviderInstanceId.make("seat-beta");
+    const seatAllBlocked = ProviderInstanceId.make("seat-blocked");
+    const otherProjectId = ProjectId.make("project:other");
+    const antigravityDriver = ProviderDriverKind.make("antigravity");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const antigravityWithSuffix: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: antigravityInstanceId,
+        driver: antigravityDriver,
+      }),
+      models: [
+        {
+          slug: "gemini-4-sonnet",
+          name: "Sonnet Fixture",
+          isCustom: false,
+          aliases: ["sonnet-alias"],
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thinking",
+                label: "Thinking",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          slug: "gemini-4-hydrogen",
+          name: "Hydrogen Fixture",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    };
+    const seatAProvider: ServerProvider = {
+      ...providerSnapshot({ instanceId: seatA, driver: codexDriver }),
+      models: [
+        { slug: "blocked-default", name: "Blocked Default", isCustom: false, capabilities: null },
+        { slug: "allowed-alt", name: "Allowed Alt", isCustom: false, capabilities: null },
+      ],
+    };
+    const seatBProvider: ServerProvider = {
+      ...providerSnapshot({ instanceId: seatB, driver: codexDriver }),
+      models: [{ slug: "allowed-beta", name: "Allowed Beta", isCustom: false, capabilities: null }],
+    };
+    const allBlockedProvider: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: seatAllBlocked,
+        driver: ProviderDriverKind.make("custom"),
+      }),
+      models: [{ slug: "only-sonnet", name: "Only Sonnet", isCustom: false, capabilities: null }],
+    };
+    const disabledPlatformProvider: ServerProvider = {
+      ...providerSnapshot({
+        instanceId: ProviderInstanceId.make("disabled-platform"),
+        driver: ProviderDriverKind.make("custom"),
+        enabled: false,
+      }),
+    };
+
+    it.effect(
+      "filters capabilities models and marks policy-denied seats distinct from platform constraints",
+      () =>
+        Effect.gen(function* () {
+          const providers = [
+            antigravityWithSuffix,
+            seatAProvider,
+            seatBProvider,
+            allBlockedProvider,
+            disabledPlatformProvider,
+          ];
+          const layerDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parentProjection([])),
+            }),
+            ServerSettings.layerTest({
+              providerInstances: {
+                [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+                [seatA]: { driver: codexDriver, enabled: true },
+                [seatB]: { driver: codexDriver, enabled: true },
+                [seatAllBlocked]: { driver: ProviderDriverKind.make("custom"), enabled: true },
+              },
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "cap-pol",
+                version: "1",
+                approvalRef: "APR-CAP",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-sonnet",
+                    effect: "deny",
+                    reason: "Blocked fixture model.",
+                    modelPatterns: ["*sonnet*"],
+                  },
+                  {
+                    id: "seat-a-other-only",
+                    effect: "allow_only",
+                    reason: "Seat A restricted to other project.",
+                    providerInstanceIds: [seatA],
+                    projectIds: [otherProjectId],
+                  },
+                ],
+              },
+            }),
+            providerRegistryLayer(providers),
+            adapterRegistryLayer(providers.map((p) => p.instanceId)),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          const caps = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.capabilities(scope, {});
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDeps))));
+
+          const ag = caps.providers.find((p) => p.providerInstanceId === antigravityInstanceId)!;
+          assert.equal(ag.canRunChildTask, true);
+          assert.deepEqual(
+            ag.models.map((m) => m.id),
+            ["gemini-4-hydrogen"],
+          );
+
+          const a = caps.providers.find((p) => p.providerInstanceId === seatA)!;
+          assert.equal(a.canRunChildTask, false);
+          assert.equal(a.canRunCrossProviderChildTask, false);
+          assert.isTrue(a.constraints.some((c) => c.startsWith("[owner-policy]")));
+          assert.isTrue(a.constraints.some((c) => c.includes("ruleId=seat-a-other-only")));
+
+          const blocked = caps.providers.find((p) => p.providerInstanceId === seatAllBlocked)!;
+          assert.equal(blocked.canRunChildTask, false);
+          assert.deepEqual(blocked.models, []);
+          assert.isTrue(
+            blocked.constraints.some(
+              (c) => c.startsWith("[owner-policy]") && c.includes("All advertised models"),
+            ),
+          );
+
+          const platformDisabled = caps.providers.find(
+            (p) => p.providerInstanceId === ProviderInstanceId.make("disabled-platform"),
+          )!;
+          assert.equal(platformDisabled.canRunChildTask, false);
+          assert.isFalse(platformDisabled.constraints.some((c) => c.startsWith("[owner-policy]")));
+        }),
+    );
+
+    it.effect(
+      "blocks denied targets across delegate_task, create_threads, and schedule_task while preserving fallback, dynamic edits, and replays",
+      () =>
+        Effect.gen(function* () {
+          const dispatched: Array<unknown> = [];
+          const scheduled: Array<ScheduledTaskUpsertInput> = [];
+          const receipts = new Set<string>();
+          const subagents: Array<unknown> = [];
+          let parentModel: { readonly instanceId: ProviderInstanceId; readonly model: string } = {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+          };
+          const providers = [
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            antigravityWithSuffix,
+            seatAProvider,
+            seatBProvider,
+          ];
+          const makeTestLayer = (policyOverride: Parameters<typeof ServerSettings.layerTest>[0]) =>
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: (id) =>
+                  Effect.succeed(
+                    id === parentThreadId
+                      ? parentProjection(subagents, parentModel)
+                      : ({
+                          thread: { id, title: "Child", projectId },
+                          runs: [],
+                          contextTransfers: [],
+                          messages: [],
+                          turnItems: [],
+                          subagents: [],
+                          providerThreads: [],
+                          providerTurns: [],
+                          runtimeRequests: [],
+                        } as unknown as OrchestrationV2ThreadProjection),
+                  ),
+                hasReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+                isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                getThreadShell: () => Effect.succeed(null),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    dispatched.push(command);
+                    receipts.add(String(command.commandId));
+                    const cmd = command as {
+                      readonly modelSelection?: {
+                        readonly instanceId: ProviderInstanceId;
+                        readonly model: string;
+                      };
+                    };
+                    const entry = {
+                      id: taskId,
+                      threadId: parentThreadId,
+                      runId: parentRunId,
+                      parentNodeId,
+                      origin: "app_owned",
+                      providerInstanceId: cmd.modelSelection?.instanceId ?? codexInstanceId,
+                      driver: "codex",
+                      childThreadId,
+                      model: cmd.modelSelection?.model ?? "gpt-5.4",
+                      status: "running",
+                      result: null,
+                    };
+                    if (subagents.length === 0) subagents.push(entry);
+                    return {
+                      sequence: dispatched.length,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: entry } }],
+                    } as never;
+                  }),
+              }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [codexInstanceId]: { driver: codexDriver, enabled: true },
+                  [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+                  [seatA]: { driver: codexDriver, enabled: true },
+                  [seatB]: { driver: codexDriver, enabled: true },
+                },
+                ...policyOverride,
+              }),
+              providerRegistryLayer(providers),
+              adapterRegistryLayer(providers.map((p) => p.instanceId)),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: (id) =>
+                  Effect.succeed(
+                    id === projectId
+                      ? Option.some({
+                          id,
+                          workspaceRoot: "/projects/test",
+                          defaultModelSelection: parentModel,
+                        } as unknown as Project)
+                      : Option.none(),
+                  ),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+                list: () => Effect.succeed({ tasks: [] }),
+                upsert: (upsertInput) =>
+                  Effect.sync(() => {
+                    scheduled.push(upsertInput);
+                    return {
+                      task: {
+                        id: ScheduledTaskId.make("st-1"),
+                        ...upsertInput,
+                      } as unknown as ScheduledTask,
+                    };
+                  }),
+              }),
+            );
+
+          const deps = makeTestLayer({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "enf-pol",
+              version: "1",
+              approvalRef: "APR-ENF",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-sonnet",
+                  effect: "deny",
+                  reason: "Blocked fixture model.",
+                  modelPatterns: ["*sonnet*"],
+                },
+                {
+                  id: "deny-blocked-default",
+                  effect: "deny",
+                  reason: "Blocked default model.",
+                  modelPatterns: ["blocked-default"],
+                },
+                {
+                  id: "seat-b-other-only",
+                  effect: "allow_only",
+                  reason: "Seat B restricted to other project.",
+                  providerInstanceIds: [seatB],
+                  projectIds: [otherProjectId],
+                },
+              ],
+            },
+          });
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const settings = yield* ServerSettings.ServerSettingsService;
+
+            // Suffixed Antigravity model matching wildcard deny fails closed with capability_denied.
+            const suffixedErr = yield* service
+              .delegateTask(scope, {
+                task: "check suffix",
+                target: {
+                  providerInstanceId: antigravityInstanceId,
+                  model: "gemini-4-sonnet-medium",
+                },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(suffixedErr.code, "capability_denied");
+            assert.include(suffixedErr.message, "[owner-policy]");
+            assert.include(suffixedErr.message, "ruleId=deny-sonnet");
+
+            // Denied seat/project scope fails closed.
+            const seatErr = yield* service
+              .delegateTask(scope, {
+                task: "check seat",
+                target: { providerInstanceId: seatB },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(seatErr.code, "capability_denied");
+            assert.include(seatErr.message, "ruleId=seat-b-other-only");
+
+            // Switching provider without explicit model skips blocked-default and picks allowed-alt.
+            yield* service.delegateTask(scope, {
+              task: "fallback model",
+              target: { providerInstanceId: seatA },
+              mode: "async",
+            });
+            assert.equal(
+              (dispatched.at(-1) as { modelSelection: { model: string } }).modelSelection.model,
+              "allowed-alt",
+            );
+
+            // Inherited disallowed parent model fails closed.
+            parentModel = { instanceId: antigravityInstanceId, model: "gemini-4-sonnet" };
+            const inheritedErr = yield* service
+              .delegateTask(scope, { task: "inherit blocked", mode: "async" })
+              .pipe(Effect.flip);
+            assert.equal(inheritedErr.code, "capability_denied");
+
+            // Driver-only auto-selection skips policy-blocked seatB and fails capability_denied when all blocked.
+            parentModel = { instanceId: codexInstanceId, model: "gpt-5.4" };
+            const createErr = yield* service
+              .createThreads(scope, {
+                threads: [
+                  {
+                    prompt: "blocked create",
+                    target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+                  },
+                ],
+              })
+              .pipe(Effect.flip);
+            assert.equal(createErr.code, "capability_denied");
+
+            parentModel = { instanceId: antigravityInstanceId, model: "gemini-4-sonnet" };
+            const scheduleErr = yield* service
+              .scheduleTask(scope, {
+                projectId,
+                prompt: "blocked schedule",
+                schedule: { kind: "interval", everyMs: 60_000 } as never,
+              })
+              .pipe(Effect.flip);
+            assert.equal(scheduleErr.code, "capability_denied");
+            assert.equal(scheduled.length, 0);
+
+            // Driver-only auto-selection skips policy-blocked candidates and returns capability_denied when all are blocked.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "2",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "deny-all-codex-driver",
+                    effect: "deny",
+                    reason: "All codex seats blocked.",
+                    drivers: [codexDriver],
+                  },
+                ],
+              },
+            });
+            const allDriverBlockedErr = yield* service
+              .delegateTask(scope, {
+                task: "auto-select blocked",
+                target: { driverKind: codexDriver },
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(allDriverBlockedErr.code, "capability_denied");
+            assert.include(allDriverBlockedErr.message, "ruleId=deny-all-codex-driver");
+
+            // Removing rule allows immediately without code changes.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "3",
+                onExpired: "fail_closed",
+                rules: [],
+              },
+            });
+            const acceptedDispatchCount = dispatched.length;
+            yield* service.delegateTask(scope, {
+              task: "now allowed",
+              clientRequestId: "replay-key-1",
+              target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+              mode: "async",
+            });
+            assert.equal(dispatched.length, acceptedDispatchCount + 1);
+
+            // Re-adding the rule still allows replaying the already-accepted clientRequestId delegation.
+            yield* settings.updateSettings({
+              orchestrationPrelaunchPolicy: {
+                enabled: true,
+                policyId: "enf-pol",
+                version: "4",
+                onExpired: "fail_closed",
+                rules: [
+                  {
+                    id: "re-added-deny",
+                    effect: "deny",
+                    reason: "Blocked again.",
+                    modelPatterns: ["*sonnet*"],
+                  },
+                ],
+              },
+            });
+            yield* service.delegateTask(scope, {
+              task: "now allowed",
+              clientRequestId: "replay-key-1",
+              target: { providerInstanceId: antigravityInstanceId, model: "gemini-4-sonnet" },
+              mode: "async",
+            });
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(deps))));
+        }),
+    );
+  });
 });
 
 describe("OrchestratorMcpService thread lookup", () => {

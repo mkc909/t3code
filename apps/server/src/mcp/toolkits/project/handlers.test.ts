@@ -13,6 +13,7 @@ import {
   type ModelSelection,
   type ProjectScript,
   type RuntimeMode,
+  type OrchestrationPrelaunchPolicy,
   type OrchestrationV2ThreadShell,
   ThreadId,
 } from "@t3tools/contracts";
@@ -59,6 +60,7 @@ const clientLaunchHarness = (input: {
   readonly providers?: readonly ServerProvider[];
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
+  readonly orchestrationPrelaunchPolicy?: OrchestrationPrelaunchPolicy;
   readonly overrideScripts?: readonly ProjectScript[];
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
@@ -83,6 +85,9 @@ const clientLaunchHarness = (input: {
     }),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
+      ...(input.orchestrationPrelaunchPolicy === undefined
+        ? {}
+        : { orchestrationPrelaunchPolicy: input.orchestrationPrelaunchPolicy }),
       ...(input.defaultRuntimeMode === undefined
         ? {}
         : { defaultRuntimeMode: input.defaultRuntimeMode }),
@@ -1466,4 +1471,120 @@ it.effect("a project update or create that is refused tells the agent why", () =
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     expect(dropped.at(-1)?.result).toMatchObject({ code: "invalid_request" });
   }),
+);
+
+it.effect(
+  "t3_thread_launch enforces orchestrationPrelaunchPolicy for explicit and default selections and permits replays",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const blockedModel = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4",
+      };
+      const allowedModel = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-haiku-4",
+      };
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-27T00:00:00.000Z",
+        models: [
+          {
+            slug: blockedModel.model,
+            name: "Blocked Fixture",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: allowedModel.model,
+            name: "Allowed Fixture",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: blockedModel,
+        providers: [provider],
+        launched,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "launch-pol",
+          version: "1",
+          approvalRef: "APR-LAUNCH",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "deny-sonnet",
+              effect: "deny",
+              reason: "Blocked fixture model.",
+              modelPatterns: ["*sonnet*"],
+            },
+          ],
+        },
+      });
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(harness.dependencies),
+          ),
+        ),
+      );
+      const launch = (args: Parameters<typeof toolkit.handle<"t3_thread_launch">>[1]) =>
+        toolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(harness.dependencies));
+
+      const explicitDenied = yield* launch({
+        title: "Blocked explicit",
+        projectId: harness.projectId,
+        modelSelection: blockedModel,
+        message: "blocked explicit",
+      });
+      expect(explicitDenied.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(0);
+
+      const defaultDenied = yield* launch({
+        title: "Blocked default",
+        projectId: harness.projectId,
+        message: "blocked default",
+      });
+      expect(defaultDenied.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(0);
+
+      const allowed = yield* launch({
+        title: "Allowed launch",
+        projectId: harness.projectId,
+        clientRequestId: "launch-replay-1",
+        modelSelection: allowedModel,
+        message: "allowed launch",
+      });
+      expect(allowed.at(-1)?.result).toMatchObject({
+        projectId: harness.projectId,
+        modelSelection: allowedModel,
+      });
+      expect(launched).toHaveLength(1);
+
+      const replayed = yield* launch({
+        title: "Allowed launch",
+        projectId: harness.projectId,
+        clientRequestId: "launch-replay-1",
+        message: "allowed launch",
+      });
+      expect(replayed.at(-1)?.result).toMatchObject({
+        projectId: harness.projectId,
+        modelSelection: allowedModel,
+      });
+      expect(launched).toHaveLength(2);
+    }),
 );

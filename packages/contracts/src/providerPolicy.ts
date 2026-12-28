@@ -46,6 +46,16 @@ export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
 export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;
 export const DEFAULT_PROVIDER_INTERACTION_MODE: ProviderInteractionMode = "default";
 
+export const OrchestrationPrelaunchTaskRole = Schema.Literals([
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+]);
+export type OrchestrationPrelaunchTaskRole = typeof OrchestrationPrelaunchTaskRole.Type;
+
 export const ProviderRequestKind = Schema.Literals([
   "command",
   "file-read",

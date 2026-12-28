@@ -46,6 +46,12 @@ import {
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+} from "../../OrchestrationPrelaunchPolicy.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
 import { ProjectToolkit } from "./tools.ts";
 
@@ -381,16 +387,17 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               );
         }
-        const projectSettings =
+        const fullServerSettings =
           replaying || project === undefined
             ? undefined
             : yield* ServerSettings.ServerSettingsService.pipe(
                 Effect.flatMap((settings) => settings.getSettings),
                 Effect.mapError(unavailable),
-                Effect.map(
-                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
-                ),
               );
+        const projectSettings =
+          fullServerSettings === undefined || project === undefined
+            ? undefined
+            : resolveProjectSettings(fullServerSettings, projectId, project).settings;
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
@@ -462,11 +469,37 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : runtimeMode;
         if (!replaying) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+          const launchCwd =
+            strategy?.type === "existing_worktree" ? strategy.worktreePath : project?.workspaceRoot;
+          const matchingProvider = OrchestrationMcp.withWorkspaceModels(providers, launchCwd).find(
+            (provider) => provider.instanceId === modelSelection.instanceId,
+          );
+          if (fullServerSettings !== undefined) {
+            const decision = evaluatePrelaunchPolicy({
+              policy: fullServerSettings.orchestrationPrelaunchPolicy,
+              nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+              target: {
+                driverKind: resolveProviderDriverKind(
+                  matchingProvider,
+                  fullServerSettings,
+                  modelSelection.instanceId,
+                ),
+                providerInstanceId: modelSelection.instanceId,
+                model: modelSelection.model,
+                modelAliases: collectProviderModelAliases({
+                  provider: matchingProvider,
+                  model: modelSelection.model,
+                }),
+                projectId,
+              },
+            });
+            if (!decision.allowed) {
+              return yield* prelaunchPolicyFailure(decision);
+            }
+          }
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
-            supportedRuntimeModes: providers.find(
-              (provider) => provider.instanceId === modelSelection.instanceId,
-            )?.supportedRuntimeModes,
+            supportedRuntimeModes: matchingProvider?.supportedRuntimeModes,
           });
         }
         const result = yield* ThreadMessageIntake.launchThread({

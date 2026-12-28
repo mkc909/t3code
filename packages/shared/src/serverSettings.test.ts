@@ -1095,3 +1095,81 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
     ).toBeNull();
   });
 });
+
+describe("orchestrationPrelaunchPolicy patching", () => {
+  it("replaces orchestrationPrelaunchPolicy whole without merging stale keys or rules", () => {
+    const first = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "pol-1",
+        version: "1",
+        approvalRef: "APR-1",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "r1",
+            effect: "deny",
+            reason: "Block fixture model",
+            modelPatterns: ["*sonnet*"],
+          },
+          {
+            id: "r2",
+            effect: "allow_only",
+            reason: "Restrict fixture seat",
+            providerInstanceIds: [ProviderInstanceId.make("seat-alpha")],
+            projectIds: [ProjectId.make("proj-alpha")],
+          },
+        ],
+      },
+    });
+    expect(first.orchestrationPrelaunchPolicy.rules).toHaveLength(2);
+    expect(first.orchestrationPrelaunchPolicy.expiresAt).toBe("2027-01-01T00:00:00.000Z");
+
+    const edited = applyServerSettingsPatch(first, {
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "pol-1",
+        version: "2",
+        onExpired: "warn_only",
+        rules: [
+          {
+            id: "r1",
+            effect: "deny",
+            reason: "Updated reason",
+            modelPatterns: ["*sonnet-v2*"],
+          },
+        ],
+      },
+    });
+    expect(edited.orchestrationPrelaunchPolicy).toEqual({
+      enabled: true,
+      policyId: "pol-1",
+      version: "2",
+      onExpired: "warn_only",
+      rules: [
+        {
+          id: "r1",
+          effect: "deny",
+          reason: "Updated reason",
+          modelPatterns: ["*sonnet-v2*"],
+        },
+      ],
+    });
+    expect("approvalRef" in edited.orchestrationPrelaunchPolicy).toBe(false);
+    expect("expiresAt" in edited.orchestrationPrelaunchPolicy).toBe(false);
+
+    const cleared = applyServerSettingsPatch(edited, {
+      orchestrationPrelaunchPolicy: {
+        enabled: false,
+        onExpired: "fail_closed",
+        rules: [],
+      },
+    });
+    expect(cleared.orchestrationPrelaunchPolicy).toEqual({
+      enabled: false,
+      onExpired: "fail_closed",
+      rules: [],
+    });
+  });
+});

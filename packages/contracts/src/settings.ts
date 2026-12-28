@@ -16,6 +16,7 @@ import {
   EnvironmentId,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
+  IsoDateTime,
   OmittedWhenNull,
   ProjectId,
   ThreadId,
@@ -36,7 +37,11 @@ import {
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProjectScript, type ProjectMutation } from "./project.ts";
-import { DEFAULT_RUNTIME_MODE, RuntimeMode } from "./providerPolicy.ts";
+import {
+  DEFAULT_RUNTIME_MODE,
+  OrchestrationPrelaunchTaskRole,
+  RuntimeMode,
+} from "./providerPolicy.ts";
 import { BrowserProfile, BrowserProfileId, DEFAULT_BROWSER_PROFILE_ID } from "./browserProfile.ts";
 import {
   BrowserRecordingFrameRate,
@@ -1439,8 +1444,74 @@ export const OpenAiCompatSettings = Schema.Struct({
   ),
 });
 export type OpenAiCompatSettings = typeof OpenAiCompatSettings.Type;
+
+const hasNonEmptyArray = (value: ReadonlyArray<unknown> | undefined): boolean =>
+  value !== undefined && value.length > 0;
+
+export const OrchestrationPrelaunchRuleEffect = Schema.Literals(["deny", "allow_only"]);
+export type OrchestrationPrelaunchRuleEffect = typeof OrchestrationPrelaunchRuleEffect.Type;
+
+export const OrchestrationPrelaunchPolicyExpiredBehavior = Schema.Literals([
+  "fail_closed",
+  "warn_only",
+]);
+export type OrchestrationPrelaunchPolicyExpiredBehavior =
+  typeof OrchestrationPrelaunchPolicyExpiredBehavior.Type;
+
+export const OrchestrationPrelaunchPolicyRule = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  effect: OrchestrationPrelaunchRuleEffect,
+  reason: TrimmedNonEmptyString,
+  approvalRef: Schema.optionalKey(TrimmedNonEmptyString),
+  drivers: Schema.optionalKey(Schema.Array(ProviderDriverKind)),
+  providerInstanceIds: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
+  modelPatterns: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  roles: Schema.optionalKey(Schema.Array(OrchestrationPrelaunchTaskRole)),
+  projectIds: Schema.optionalKey(Schema.Array(ProjectId)),
+  expiresAt: Schema.optionalKey(IsoDateTime),
+}).check(
+  Schema.makeFilter((rule) => {
+    const hasTarget =
+      hasNonEmptyArray(rule.drivers) ||
+      hasNonEmptyArray(rule.providerInstanceIds) ||
+      hasNonEmptyArray(rule.modelPatterns);
+    const hasScope = hasNonEmptyArray(rule.projectIds) || hasNonEmptyArray(rule.roles);
+    if (rule.effect === "deny") {
+      return (
+        hasTarget ||
+        hasScope ||
+        "Deny prelaunch rules must specify at least one non-empty match field."
+      );
+    }
+    return (
+      (hasTarget && hasScope) ||
+      "Allow-only prelaunch rules must specify a non-empty target and a non-empty projectIds or roles allowlist."
+    );
+  }),
+);
+export type OrchestrationPrelaunchPolicyRule = typeof OrchestrationPrelaunchPolicyRule.Type;
+
+export const OrchestrationPrelaunchPolicy = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  policyId: Schema.optionalKey(TrimmedNonEmptyString),
+  version: Schema.optionalKey(TrimmedNonEmptyString),
+  approvalRef: Schema.optionalKey(TrimmedNonEmptyString),
+  updatedAt: Schema.optionalKey(IsoDateTime),
+  expiresAt: Schema.optionalKey(IsoDateTime),
+  onExpired: OrchestrationPrelaunchPolicyExpiredBehavior.pipe(
+    Schema.withDecodingDefault(Effect.succeed("fail_closed" as const)),
+  ),
+  rules: Schema.Array(OrchestrationPrelaunchPolicyRule).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type OrchestrationPrelaunchPolicy = typeof OrchestrationPrelaunchPolicy.Type;
+
 export const ServerSettings = Schema.Struct({
   openAiCompat: OpenAiCompatSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  orchestrationPrelaunchPolicy: OrchestrationPrelaunchPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
@@ -1891,6 +1962,7 @@ const ModelSelectionPatch = Schema.Struct({
 
 export const ServerSettingsPatch = Schema.Struct({
   openAiCompat: Schema.optionalKey(OpenAiCompatSettings),
+  orchestrationPrelaunchPolicy: Schema.optionalKey(OrchestrationPrelaunchPolicy),
   setModelFavorites: Schema.optionalKey(
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),
@@ -2110,7 +2182,7 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "openAiCompat") {
+    if (key === "openAiCompat" || key === "orchestrationPrelaunchPolicy") {
       changesAccess = true;
       changesProviders = true;
     } else if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
