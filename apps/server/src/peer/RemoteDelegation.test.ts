@@ -309,6 +309,7 @@ const boxToolkitLayer = (
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
     hasReceipt: () => Effect.succeed(false),
+    hasAcceptedReceipt: () => Effect.succeed(false),
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
     getRunCount: (threadId) =>
@@ -4396,6 +4397,170 @@ it.effect(
         expect(JSON.stringify(denied.content)).toContain("capability_denied");
         expect(JSON.stringify(denied.content)).toContain("deny-antigravity-driver");
         expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation enforces custom reasoning option descriptors and fails closed when option role metadata is missing",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-custom-opt-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-model",
+              name: "Base Model",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "depth_mode",
+                    label: "Depth",
+                    type: "select",
+                    role: "reasoning",
+                    options: [
+                      { id: "low", label: "Low" },
+                      { id: "high", label: "High" },
+                    ],
+                  },
+                  {
+                    id: "style_preset",
+                    label: "Style",
+                    type: "select",
+                    options: [{ id: "high", label: "High" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let stripOptionRoles = false;
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (_input, next) =>
+          next().pipe(
+            Effect.map((capabilities) =>
+              stripOptionRoles
+                ? {
+                    ...capabilities,
+                    providers: capabilities.providers.map((provider) => ({
+                      ...provider,
+                      models: provider.models.map((model) => ({
+                        ...model,
+                        ...(model.options === undefined
+                          ? {}
+                          : {
+                              options: model.options.map(({ role: _role, ...option }) => option),
+                            }),
+                      })),
+                    })),
+                  }
+                : capabilities,
+            ),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        // 1. Custom reasoning option role enforces suffixed deny patterns on the source host.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-custom-reasoning-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        const deniedByReasoningRole = yield* a.call("delegate_task", {
+          task: "Must be blocked via custom reasoning option role.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "high" }],
+          },
+        });
+        expect(deniedByReasoningRole.isError).toBe(true);
+        expect(JSON.stringify(deniedByReasoningRole.content)).toContain("deny-high-suffix");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 2. Known non-reasoning option (role: "none") is not falsely blocked.
+        const allowedNonReasoning = yield* a.call("delegate_task", {
+          task: "Known non-reasoning option should pass.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "style_preset", value: "high" }],
+          },
+        });
+        expect(allowedNonReasoning.isError).toBe(false);
+
+        // 3. Missing option role metadata fails closed when a modelPatterns rule applies.
+        stripOptionRoles = true;
+        yield* Ref.set(thread.launched, null);
+        const deniedMissingRole = yield* a.call("delegate_task", {
+          task: "Missing option role must fail closed under modelPatterns.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(deniedMissingRole.isError).toBe(true);
+        expect(JSON.stringify(deniedMissingRole.content)).toContain("capability_denied");
+        expect(JSON.stringify(deniedMissingRole.content)).toContain("reasoning-option metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+
+        // 4. Missing option role metadata does not block when no modelPatterns rule applies.
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-custom-reasoning-pol",
+            version: "2",
+            onExpired: "fail_closed",
+            rules: [],
+          },
+        });
+        const allowedWithoutModelRules = yield* a.call("delegate_task", {
+          task: "Allowed without applicable modelPatterns rules.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: remoteSeatId,
+            model: "base-model",
+            options: [{ id: "depth_mode", value: "low" }],
+          },
+        });
+        expect(allowedWithoutModelRules.isError).toBe(false);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

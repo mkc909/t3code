@@ -153,6 +153,15 @@ const clientLaunchHarness = (input: {
               `${candidate.commandId}:initial-message` === String(commandId),
           ),
         ),
+      hasAcceptedReceipt: (commandId, threadId) =>
+        Effect.succeed(
+          input.launched.some(
+            (candidate) =>
+              candidate.threadId === threadId &&
+              candidate.initialMessage !== undefined &&
+              `${candidate.commandId}:initial-message` === String(commandId),
+          ),
+        ),
       getThreadRecords: (threadId) => {
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
         const extraRuns = input.extraRunsByThread?.get(threadId) ?? [];

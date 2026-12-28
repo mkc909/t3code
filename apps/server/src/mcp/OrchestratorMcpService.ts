@@ -130,12 +130,15 @@ import {
   evaluateCatalogSeatPrelaunchPolicy,
   evaluatePrelaunchPolicy,
   evaluateSeatPrelaunchPolicy,
+  extractPrelaunchPolicyDenialMessage,
   formatAllModelsBlockedConstraint,
   formatPrelaunchPolicyDenial,
   logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
   resolveProviderDriverKind,
+  resolveThreadWorkspaceCwd,
   stalePolicyWarningDecision,
+  withWorkspaceModels,
   type PrelaunchPolicyDecision,
   type PrelaunchPolicyDenial,
 } from "./OrchestrationPrelaunchPolicy.ts";
@@ -442,7 +445,7 @@ function advertisedModelsHint(models: ReadonlyArray<ServerProviderModel>, reques
   }.`;
 }
 
-/** Option ids and allowed values are all a delegating agent needs; labels are UI copy. */
+/** Option ids, allowed values, and role are what a delegating agent and remote policy need. */
 function capabilityModelOption(descriptor: ProviderOptionDescriptor): OrchestratorMcpModelOption {
   const defaultValue = getProviderOptionCurrentValue(descriptor);
   return {
@@ -450,6 +453,7 @@ function capabilityModelOption(descriptor: ProviderOptionDescriptor): Orchestrat
     values:
       descriptor.type === "boolean" ? [false, true] : descriptor.options.map((choice) => choice.id),
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
+    role: descriptor.role ?? "none",
   };
 }
 
@@ -476,19 +480,7 @@ function antigravitySuffixedModel(provider: ServerProvider, model: string) {
   }
 }
 
-/** A folder's own provider config can add models that only its workspace snapshot lists. */
-export const withWorkspaceModels = (
-  providers: ReadonlyArray<ServerProvider>,
-  cwd: string | undefined,
-): ReadonlyArray<ServerProvider> =>
-  cwd === undefined
-    ? providers
-    : providers.map((provider) => {
-        const models = provider.workspaceSnapshots?.find(
-          (snapshot) => snapshot.cwd === cwd,
-        )?.models;
-        return models === undefined ? provider : { ...provider, models };
-      });
+export { resolveThreadWorkspaceCwd, withWorkspaceModels };
 
 const withV = (version: string) => (version.startsWith("v") ? version : `v${version}`);
 
@@ -1689,14 +1681,7 @@ const make = Effect.gen(function* () {
 
   /** The folder the composer's model picker scans for this thread. */
   const parentWorkspaceCwd = (parent: Pick<OrchestrationV2ThreadProjection, "thread">) =>
-    parent.thread.worktreePath
-      ? Effect.succeed(parent.thread.worktreePath)
-      : projects.getById(parent.thread.projectId).pipe(
-          Effect.map((project) =>
-            Option.getOrUndefined(Option.map(project, ({ workspaceRoot }) => workspaceRoot)),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        );
+    resolveThreadWorkspaceCwd(parent.thread, projects.getById);
 
   const scanWorkspace = (instanceId: ServerProvider["instanceId"], cwd: string) =>
     projects
@@ -3325,7 +3310,10 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "delegate-task",
       });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const isRetryOfAcceptedDelegation = yield* threadManagement.hasAcceptedReceipt(
+        commandId,
+        scope.thread.threadId,
+      );
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
@@ -3719,7 +3707,10 @@ const make = Effect.gen(function* () {
                 requestKey: key,
                 index,
               });
-              const isRetryOfAcceptedCreation = yield* threadManagement.hasReceipt(commandId);
+              const isRetryOfAcceptedCreation = yield* threadManagement.hasAcceptedReceipt(
+                commandId,
+                threadId,
+              );
               const committedThread = isRetryOfAcceptedCreation
                 ? yield* threadManagement
                     .getThreadShell(threadId)
@@ -3812,15 +3803,17 @@ const make = Effect.gen(function* () {
                   operation: "dispatch-thread",
                   index,
                 });
-                const isRetryOfAcceptedMessage =
-                  yield* threadManagement.hasReceipt(dispatchCommandId);
+                const isRetryOfAcceptedMessage = yield* threadManagement.hasAcceptedReceipt(
+                  dispatchCommandId,
+                  threadId,
+                );
                 if (!isRetryOfAcceptedMessage) {
                   const settings = yield* serverSettings.getSettings.pipe(
                     Effect.mapError(() =>
                       failure("orchestration_error", "Unable to read server settings."),
                     ),
                   );
-                  const dispatchProviders = yield* loadProviders;
+                  const dispatchProviders = withWorkspaceModels(yield* loadProviders, cwd);
                   const dispatchProvider = dispatchProviders.find(
                     (candidate) => candidate.instanceId === resolvedModelSelection.instanceId,
                   );
@@ -4173,7 +4166,8 @@ const make = Effect.gen(function* () {
         operation: "thread-send",
       });
       const isRetryOfAcceptedSend =
-        input.clientRequestId !== undefined && (yield* threadManagement.hasReceipt(commandId));
+        input.clientRequestId !== undefined &&
+        (yield* threadManagement.hasAcceptedReceipt(commandId, input.threadId));
       if (!isRetryOfAcceptedSend) {
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
@@ -4238,14 +4232,18 @@ const make = Effect.gen(function* () {
           creationSource: "mcp",
         })
         .pipe(
-          Effect.mapError((error) =>
-            isThreadManagementError(error)
+          Effect.mapError((error) => {
+            const policyDenial = extractPrelaunchPolicyDenialMessage(error);
+            if (policyDenial !== undefined) {
+              return failure("capability_denied", policyDenial);
+            }
+            return isThreadManagementError(error)
               ? threadManagementFailure(error)
               : failure(
                   "orchestration_error",
                   `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                ),
-          ),
+                );
+          }),
         );
       return {
         threadId: input.threadId,

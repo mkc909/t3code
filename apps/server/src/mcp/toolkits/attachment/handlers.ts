@@ -7,10 +7,12 @@ import {
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -19,6 +21,7 @@ import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import {
   collectProviderModelAliases,
   evaluatePrelaunchPolicy,
+  extractPrelaunchPolicyDenialMessage,
   logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
   resolveProviderDriverKind,
@@ -111,9 +114,20 @@ export const layer = McpToolAccess.toLayer(
             );
             if (settings.orchestrationPrelaunchPolicy.enabled) {
               const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+              const workspaceCwd = yield* OrchestrationMcp.resolveThreadWorkspaceCwd(
+                projection.thread,
+                (projectId) =>
+                  Effect.serviceOption(Project.ProjectService).pipe(
+                    Effect.flatMap((service) =>
+                      Option.isSome(service)
+                        ? service.value.getById(projectId)
+                        : Effect.succeedNone,
+                    ),
+                  ),
+              );
               const matchingProvider = OrchestrationMcp.withWorkspaceModels(
                 providers,
-                projection.thread.worktreePath ?? undefined,
+                workspaceCwd,
               ).find(
                 (provider) => provider.instanceId === projection.thread.modelSelection.instanceId,
               );
@@ -164,16 +178,24 @@ export const layer = McpToolAccess.toLayer(
               createdBy: "agent",
               creationSource: "mcp",
             }).pipe(
-              Effect.mapError((error) =>
-                error._tag === "AttachmentClaimError"
-                  ? new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: error.message,
-                    })
-                  : OrchestrationMcp.isThreadManagementError(error)
-                    ? OrchestrationMcp.threadManagementFailure(error)
-                    : dispatchFailure(error),
-              ),
+              Effect.mapError((error) => {
+                if (error._tag === "AttachmentClaimError") {
+                  return new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: error.message,
+                  });
+                }
+                const policyDenial = extractPrelaunchPolicyDenialMessage(error);
+                if (policyDenial !== undefined) {
+                  return new OrchestratorMcpFailure({
+                    code: "capability_denied",
+                    message: policyDenial,
+                  });
+                }
+                return OrchestrationMcp.isThreadManagementError(error)
+                  ? OrchestrationMcp.threadManagementFailure(error)
+                  : dispatchFailure(error);
+              }),
             );
             return {
               threadId: projection.thread.id,

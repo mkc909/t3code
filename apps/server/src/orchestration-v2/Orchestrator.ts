@@ -235,7 +235,10 @@ import {
   evaluatePrelaunchPolicy,
   formatPrelaunchPolicyDenial,
   logPrelaunchPolicyWarningIfStale,
+  messageRequiresPrelaunchPolicy,
   resolveProviderDriverKind,
+  resolveThreadWorkspaceCwd,
+  withWorkspaceModels,
 } from "../mcp/OrchestrationPrelaunchPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -1719,48 +1722,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
-  const evaluateScheduledRunPrelaunchPolicy = Effect.fn(
-    "Orchestrator.evaluateScheduledRunPrelaunchPolicy",
-  )(function* (input: {
-    readonly settings: Effect.Success<typeof serverSettings.getSettings>;
-    readonly nowMs: number;
-    readonly projectId: ProjectId;
-    readonly modelSelection: ModelSelection;
-    readonly surface: string;
-  }) {
-    const providers = Option.isSome(providerRegistryOption)
-      ? yield* providerRegistryOption.value.getProviders
-      : [];
-    const provider = providers.find(
-      (candidate) => candidate.instanceId === input.modelSelection.instanceId,
-    );
-    const decision = evaluatePrelaunchPolicy({
-      policy: input.settings.orchestrationPrelaunchPolicy,
-      nowMs: input.nowMs,
-      target: {
-        driverKind: resolveProviderDriverKind(
-          provider,
-          input.settings,
-          input.modelSelection.instanceId,
-        ),
+  const evaluateRunPrelaunchPolicy = Effect.fn("Orchestrator.evaluateRunPrelaunchPolicy")(
+    function* (input: {
+      readonly settings: Effect.Success<typeof serverSettings.getSettings>;
+      readonly nowMs: number;
+      readonly thread: Pick<
+        OrchestrationV2ThreadProjection["thread"],
+        "projectId" | "worktreePath"
+      >;
+      readonly modelSelection: ModelSelection;
+      readonly surface: string;
+    }) {
+      const providers = Option.isSome(providerRegistryOption)
+        ? yield* providerRegistryOption.value.getProviders
+        : [];
+      const workspaceCwd = yield* resolveThreadWorkspaceCwd(input.thread, projects.get);
+      const provider = withWorkspaceModels(providers, workspaceCwd).find(
+        (candidate) => candidate.instanceId === input.modelSelection.instanceId,
+      );
+      const decision = evaluatePrelaunchPolicy({
+        policy: input.settings.orchestrationPrelaunchPolicy,
+        nowMs: input.nowMs,
+        target: {
+          driverKind: resolveProviderDriverKind(
+            provider,
+            input.settings,
+            input.modelSelection.instanceId,
+          ),
+          providerInstanceId: input.modelSelection.instanceId,
+          model: input.modelSelection.model,
+          modelAliases: collectProviderModelAliases({
+            provider,
+            model: input.modelSelection.model,
+            options: input.modelSelection.options,
+          }),
+          projectId: input.thread.projectId,
+        },
+      });
+      yield* logPrelaunchPolicyWarningIfStale(decision, {
+        surface: input.surface,
         providerInstanceId: input.modelSelection.instanceId,
         model: input.modelSelection.model,
-        modelAliases: collectProviderModelAliases({
-          provider,
-          model: input.modelSelection.model,
-          options: input.modelSelection.options,
-        }),
-        projectId: input.projectId,
-      },
-    });
-    yield* logPrelaunchPolicyWarningIfStale(decision, {
-      surface: input.surface,
-      providerInstanceId: input.modelSelection.instanceId,
-      model: input.modelSelection.model,
-      projectId: input.projectId,
-    });
-    return decision;
-  });
+        projectId: input.thread.projectId,
+      });
+      return decision;
+    },
+  );
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -2781,28 +2788,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projectOverride !== undefined
           ? !projectOverride
           : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
-      const scheduledPrelaunchDenial =
-        queuedMessage?.scheduledTaskId !== undefined &&
+      const isScheduledQueuedMessage = queuedMessage?.scheduledTaskId !== undefined;
+      const queuedPrelaunchDenial =
+        queuedMessage !== undefined &&
+        messageRequiresPrelaunchPolicy(queuedMessage) &&
         settings.orchestrationPrelaunchPolicy.enabled
-          ? yield* evaluateScheduledRunPrelaunchPolicy({
+          ? yield* evaluateRunPrelaunchPolicy({
               settings,
               nowMs: DateTime.toEpochMillis(yield* DateTime.now),
-              projectId: projection.thread.projectId,
+              thread: projection.thread,
               modelSelection,
-              surface: "scheduled_task_queue_start",
+              surface: isScheduledQueuedMessage ? "scheduled_task_queue_start" : "mcp_queue_start",
             }).pipe(Effect.map((decision) => (decision.allowed ? undefined : decision)))
           : undefined;
-      const blockedByPrelaunchPolicy = scheduledPrelaunchDenial !== undefined;
-      if (scheduledPrelaunchDenial !== undefined) {
-        yield* Effect.logWarning("orchestration-prelaunch-policy.scheduled-queue-held", {
-          threadId,
-          runId: queuedRun.id,
-          scheduledTaskId: queuedMessage?.scheduledTaskId,
-          providerInstanceId: modelSelection.instanceId,
-          model: modelSelection.model,
-          projectId: projection.thread.projectId,
-          reason: formatPrelaunchPolicyDenial(scheduledPrelaunchDenial),
-        });
+      const blockedByPrelaunchPolicy = queuedPrelaunchDenial !== undefined;
+      if (queuedPrelaunchDenial !== undefined) {
+        yield* Effect.logWarning(
+          isScheduledQueuedMessage
+            ? "orchestration-prelaunch-policy.scheduled-queue-held"
+            : "orchestration-prelaunch-policy.queue-held",
+          {
+            threadId,
+            runId: queuedRun.id,
+            ...(isScheduledQueuedMessage
+              ? { scheduledTaskId: queuedMessage.scheduledTaskId }
+              : { creationSource: queuedMessage?.creationSource }),
+            providerInstanceId: modelSelection.instanceId,
+            model: modelSelection.model,
+            projectId: projection.thread.projectId,
+            reason: formatPrelaunchPolicyDenial(queuedPrelaunchDenial),
+          },
+        );
       }
       const providerFailed =
         failureClass !== undefined &&
@@ -8241,17 +8257,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+      const steerModelSelection =
+        delegatedCompletion === undefined && notification === undefined
+          ? modelSelection
+          : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
+            modelSelection);
+      if (messageRequiresPrelaunchPolicy(command)) {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        if (settings.orchestrationPrelaunchPolicy.enabled) {
+          const decision = yield* evaluateRunPrelaunchPolicy({
+            settings,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+            thread: projection.thread,
+            modelSelection: steerModelSelection,
+            surface:
+              command.scheduledTaskId !== undefined ? "scheduled_task_dispatch" : "mcp_dispatch",
+          });
+          if (!decision.allowed) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: formatPrelaunchPolicyDenial(decision),
+            });
+          }
+        }
+      }
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
         projection,
-        modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+        modelSelection: steerModelSelection,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
@@ -8341,15 +8378,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = queueTailModelSelection(projection);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
-    if (command.scheduledTaskId !== undefined && startsOrQueuesRun && !shouldQueue) {
+    if (messageRequiresPrelaunchPolicy(command) && startsOrQueuesRun) {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       if (settings.orchestrationPrelaunchPolicy.enabled) {
-        const decision = yield* evaluateScheduledRunPrelaunchPolicy({
+        const decision = yield* evaluateRunPrelaunchPolicy({
           settings,
           nowMs: DateTime.toEpochMillis(yield* DateTime.now),
-          projectId: projection.thread.projectId,
+          thread: projection.thread,
           modelSelection,
-          surface: "scheduled_task_dispatch",
+          surface:
+            command.scheduledTaskId !== undefined ? "scheduled_task_dispatch" : "mcp_dispatch",
         });
         if (!decision.allowed) {
           return yield* new OrchestratorDispatchError({

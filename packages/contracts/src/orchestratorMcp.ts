@@ -653,6 +653,8 @@ export const OrchestratorMcpModelOption = Schema.Struct({
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
   default: Schema.optional(ProviderOptionSelectionValue),
+  /** Descriptor role on current servers (`"none"` when uncategorized); absent on older peers. */
+  role: Schema.optional(Schema.Literals(["reasoning", "mode", "none"])),
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 

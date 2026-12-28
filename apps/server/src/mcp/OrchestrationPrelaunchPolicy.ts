@@ -14,6 +14,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 export interface PrelaunchPolicyTarget {
   readonly driverKind?: ProviderDriverKind | undefined;
@@ -217,6 +218,70 @@ const GENERIC_REASONING_OPTION_IDS = new Set([
   "thinking",
 ]);
 
+export function isGenericReasoningOptionId(optionId: string): boolean {
+  return GENERIC_REASONING_OPTION_IDS.has(optionId);
+}
+
+/** A folder's own provider config can add models that only its workspace snapshot lists. */
+export const withWorkspaceModels = (
+  providers: ReadonlyArray<ServerProvider>,
+  cwd: string | undefined,
+): ReadonlyArray<ServerProvider> =>
+  cwd === undefined
+    ? providers
+    : providers.map((provider) => {
+        const models = provider.workspaceSnapshots?.find(
+          (snapshot) => snapshot.cwd === cwd,
+        )?.models;
+        return models === undefined ? provider : { ...provider, models };
+      });
+
+/** Resolves a thread's model-catalog folder, falling back to its project root. */
+export const resolveThreadWorkspaceCwd = <E>(
+  thread: { readonly worktreePath: string | null; readonly projectId: ProjectId },
+  getProjectById: (
+    projectId: ProjectId,
+  ) => Effect.Effect<Option.Option<{ readonly workspaceRoot: string }>, E>,
+): Effect.Effect<string | undefined> =>
+  thread.worktreePath
+    ? Effect.succeed(thread.worktreePath)
+    : getProjectById(thread.projectId).pipe(
+        Effect.map((project) =>
+          Option.getOrUndefined(Option.map(project, ({ workspaceRoot }) => workspaceRoot)),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
+
+export function messageRequiresPrelaunchPolicy(input: {
+  readonly scheduledTaskId?: unknown;
+  readonly creationSource?: string | undefined;
+}): boolean {
+  return input.scheduledTaskId !== undefined || input.creationSource === "mcp";
+}
+
+export function extractPrelaunchPolicyDenialMessage(error: unknown): string | undefined {
+  if (typeof error === "string") {
+    return error.startsWith("[owner-policy]") ? error : undefined;
+  }
+  if (typeof error === "object" && error !== null) {
+    if (
+      "cause" in error &&
+      typeof error.cause === "string" &&
+      error.cause.startsWith("[owner-policy]")
+    ) {
+      return error.cause;
+    }
+    if (
+      "message" in error &&
+      typeof error.message === "string" &&
+      error.message.includes("[owner-policy]")
+    ) {
+      return error.message.slice(error.message.indexOf("[owner-policy]"));
+    }
+  }
+  return undefined;
+}
+
 function collectReasoningOptionSuffixes(
   advertised: ProviderModelSummary | undefined,
   options: ReadonlyArray<ProviderOptionSelection> | undefined,
@@ -262,17 +327,26 @@ export function collectProviderModelAliases(input: {
         ...(legacyAntigravityBase.aliases ?? []),
       );
     }
-    if (advertised === undefined) {
-      const suffixedBase = findSuffixedBaseModel(input.provider, seed);
-      if (suffixedBase !== undefined) {
-        extras.push(suffixedBase.slug, suffixedBase.name, ...(suffixedBase.aliases ?? []));
-      }
+    const suffixedBase =
+      advertised === undefined ? findSuffixedBaseModel(input.provider, seed) : undefined;
+    if (suffixedBase !== undefined) {
+      extras.push(suffixedBase.slug, suffixedBase.name, ...(suffixedBase.aliases ?? []));
     }
-    const reasoningSuffixes = collectReasoningOptionSuffixes(advertised, input.options);
+    const advertisedHasReasoningDescriptor =
+      advertised?.capabilities?.optionDescriptors?.some(
+        (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
+      ) === true;
+    const descriptorSource = advertisedHasReasoningDescriptor
+      ? advertised
+      : (legacyAntigravityBase ?? suffixedBase ?? advertised);
+    const reasoningSuffixes = collectReasoningOptionSuffixes(descriptorSource, input.options);
     if (reasoningSuffixes.length > 0) {
+      const familyEntries = [advertised, legacyAntigravityBase, suffixedBase].filter(
+        (family): family is ProviderModelSummary => family !== undefined,
+      );
       const bases = [
         seed,
-        ...(advertised === undefined ? [] : [advertised.slug, ...(advertised.aliases ?? [])]),
+        ...familyEntries.flatMap((family) => [family.slug, ...(family.aliases ?? [])]),
       ];
       for (const suffix of reasoningSuffixes) {
         const lowerSuffix = `-${suffix.toLowerCase()}`;

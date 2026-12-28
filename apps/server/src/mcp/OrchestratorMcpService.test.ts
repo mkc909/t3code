@@ -1751,6 +1751,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -1875,6 +1876,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -1964,6 +1966,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
@@ -2520,9 +2523,9 @@ describe("OrchestratorMcpService provider resolution", () => {
             id: "gpt-6",
             label: "Sol",
             options: [
-              { id: "effort", values: ["low", "high"], default: "high" },
-              { id: "fastMode", values: [false, true] },
-              { id: "agent", values: ["build"], default: "build" },
+              { id: "effort", values: ["low", "high"], default: "high", role: "none" },
+              { id: "fastMode", values: [false, true], role: "none" },
+              { id: "agent", values: ["build"], default: "build", role: "none" },
             ],
           },
           { id: "gpt-4" },
@@ -2562,6 +2565,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2666,6 +2670,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -2739,6 +2744,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -2854,6 +2860,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -2943,6 +2950,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -2997,6 +3005,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
           dispatch: (command) =>
             Effect.fail(
@@ -3061,6 +3070,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childShell),
@@ -3114,6 +3124,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -3204,6 +3215,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -3313,6 +3325,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
@@ -3431,6 +3444,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ),
               ),
             hasReceipt: () => Ref.get(accepted),
+            hasAcceptedReceipt: () => Ref.get(accepted),
             isProviderInstanceEnabledForProject: () =>
               Ref.get(everyCandidateDisabled).pipe(Effect.map((disabled) => !disabled)),
             assertProviderInstanceEnabled: ({ projectId, instanceId }) =>
@@ -3965,6 +3979,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               getThreadRecords: (threadId) =>
@@ -4965,6 +4980,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             NodeCrypto.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadRecords: (threadId) =>
                 Effect.succeed(
@@ -5106,6 +5122,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             hasReceipt: () => Effect.succeed(false),
+            hasAcceptedReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
               Effect.succeed(
@@ -5219,6 +5236,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -5290,6 +5308,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          hasAcceptedReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection([]) : childProjection),
@@ -5606,6 +5625,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                         } as unknown as OrchestrationV2ThreadProjection),
                   ),
                 hasReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+                hasAcceptedReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
                 isProviderInstanceEnabledForProject: () => Effect.succeed(true),
                 getThreadShell: () => Effect.succeed(null),
                 dispatch: (command) =>
@@ -5934,6 +5954,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       } as unknown as OrchestrationV2ThreadProjection),
                 ),
               hasReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
+              hasAcceptedReceipt: (commandId) => Effect.succeed(receipts.has(String(commandId))),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: (id) => {
@@ -6158,6 +6179,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       } as unknown as OrchestrationV2ThreadProjection),
                 ),
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: () => Effect.succeed(null),
@@ -6292,6 +6314,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: () => Effect.succeed(parentProjection([])),
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: () => Effect.succeed(null),
@@ -6464,6 +6487,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: () => Effect.succeed(parentProjection([])),
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: () => Effect.succeed(null),
@@ -6554,6 +6578,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: () => Effect.succeed(parentProjection([])),
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: () => Effect.succeed(null),
@@ -6667,6 +6692,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadRecords: () => Effect.succeed(parentProjection([])),
               hasReceipt: () => Effect.succeed(false),
+              hasAcceptedReceipt: () => Effect.succeed(false),
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
               assertProviderInstanceEnabled: () => Effect.void,
               getThreadShell: () => Effect.succeed(null),
@@ -7532,6 +7558,9 @@ describe("OrchestratorMcpService thread stop", () => {
         };
         const sent = yield* Ref.make(0);
         const accepted = yield* Ref.make(false);
+        const receiptStatus = yield* Ref.make<"accepted" | "rejected">("accepted");
+        const receiptThreadId = yield* Ref.make<ThreadId>(targetId);
+        const dispatchDenial = yield* Ref.make<string | undefined>(undefined);
         const provider: ServerProvider = {
           instanceId: seatId,
           driver: ProviderDriverKind.make("codex"),
@@ -7585,8 +7614,30 @@ describe("OrchestratorMcpService thread stop", () => {
                 getThreadShell: (id) => Effect.succeed(id === targetId ? targetShell : null),
                 getProjectThreadRecords: () => Effect.succeed(targetProjection),
                 hasReceipt: () => Ref.get(accepted),
+                hasAcceptedReceipt: (_commandId, threadId) =>
+                  Effect.all([
+                    Ref.get(accepted),
+                    Ref.get(receiptStatus),
+                    Ref.get(receiptThreadId),
+                  ]).pipe(
+                    Effect.map(
+                      ([exists, status, recordedThreadId]) =>
+                        exists && status === "accepted" && recordedThreadId === threadId,
+                    ),
+                  ),
                 sendToThread: () =>
-                  Ref.update(sent, (count) => count + 1).pipe(Effect.as(sendResult)),
+                  Ref.get(dispatchDenial).pipe(
+                    Effect.flatMap((denial) =>
+                      denial !== undefined
+                        ? Effect.fail({
+                            _tag: "OrchestratorDispatchError",
+                            commandId: CommandId.make("cmd:raced-send"),
+                            commandType: "message.dispatch",
+                            cause: denial,
+                          } as never)
+                        : Ref.update(sent, (count) => count + 1).pipe(Effect.as(sendResult)),
+                    ),
+                  ),
               }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([provider]),
@@ -7649,12 +7700,67 @@ describe("OrchestratorMcpService thread stop", () => {
               ],
             },
           });
+          // A rejected receipt must not bypass preflight policy.
+          yield* Ref.set(receiptStatus, "rejected");
+          yield* Ref.set(receiptThreadId, targetId);
+          const rejectedReplay = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "allowed send",
+              clientRequestId: "send-policy-req-2",
+            })
+            .pipe(Effect.flip);
+          assert.equal(rejectedReplay.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          // An accepted receipt recorded for another thread must not bypass preflight policy.
+          yield* Ref.set(receiptStatus, "accepted");
+          yield* Ref.set(receiptThreadId, ThreadId.make("other-thread-id"));
+          const wrongThreadReplay = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "allowed send",
+              clientRequestId: "send-policy-req-2",
+            })
+            .pipe(Effect.flip);
+          assert.equal(wrongThreadReplay.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          // A matching accepted receipt allows idempotent replay.
+          yield* Ref.set(receiptStatus, "accepted");
+          yield* Ref.set(receiptThreadId, targetId);
           const replayed = yield* mcp.sendToThread(client, {
             threadId: targetId,
             message: "allowed send",
             clientRequestId: "send-policy-req-2",
           });
           assert.equal(replayed.status, "queued");
+          assert.equal(yield* Ref.get(sent), 2);
+
+          // Dispatch-time policy denial after preflight maps to capability_denied.
+          yield* Ref.set(accepted, false);
+          yield* Ref.set(
+            dispatchDenial,
+            "[owner-policy] Owner prelaunch policy denied launch (ruleId=deny-high-suffix, effect=deny): Raced switch.",
+          );
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "4",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          });
+          const racedDenial = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "raced send",
+              clientRequestId: "send-policy-req-3",
+            })
+            .pipe(Effect.flip);
+          assert.equal(racedDenial.code, "capability_denied");
+          assert.include(racedDenial.message, "[owner-policy]");
           assert.equal(yield* Ref.get(sent), 2);
         }).pipe(Effect.provide(testLayer));
       }),

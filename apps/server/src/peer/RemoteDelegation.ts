@@ -53,6 +53,7 @@ import {
   collectProviderModelAliases,
   evaluateIncompleteModelIdentityPolicy,
   evaluatePrelaunchPolicy,
+  isGenericReasoningOptionId,
   logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
 } from "../mcp/OrchestrationPrelaunchPolicy.ts";
@@ -390,6 +391,32 @@ const make = Effect.gen(function* () {
       );
       if (settings.orchestrationPrelaunchPolicy.enabled) {
         type RemoteModel = OrchestratorMcpCapabilitiesResult["providers"][number]["models"][number];
+        const mergeRemoteOptions = (
+          existing: RemoteModel["options"],
+          incoming: RemoteModel["options"],
+        ): RemoteModel["options"] => {
+          if (existing === undefined) return incoming;
+          if (incoming === undefined) return existing;
+          const byId = new Map<string, NonNullable<RemoteModel["options"]>[number]>();
+          for (const option of existing) byId.set(option.id, option);
+          for (const option of incoming) {
+            const prev = byId.get(option.id);
+            if (prev === undefined) {
+              byId.set(option.id, option);
+              continue;
+            }
+            const mergedValues = [...new Set([...prev.values, ...option.values])];
+            const role = prev.role ?? option.role;
+            const defaultValue = prev.default ?? option.default;
+            byId.set(option.id, {
+              id: option.id,
+              values: mergedValues,
+              ...(defaultValue === undefined ? {} : { default: defaultValue }),
+              ...(role === undefined ? {} : { role }),
+            });
+          }
+          return [...byId.values()];
+        };
         const mergeRemoteModels = (
           existing: ReadonlyArray<RemoteModel>,
           incoming: ReadonlyArray<RemoteModel>,
@@ -402,12 +429,14 @@ const make = Effect.gen(function* () {
               return;
             }
             const mergedAliases = [...new Set([...(prev.aliases ?? []), ...(entry.aliases ?? [])])];
+            const mergedOptions = mergeRemoteOptions(prev.options, entry.options);
             byId.set(entry.id, {
               ...prev,
               ...(prev.label === undefined && entry.label !== undefined
                 ? { label: entry.label }
                 : {}),
               ...(mergedAliases.length === 0 ? {} : { aliases: mergedAliases }),
+              ...(mergedOptions === undefined ? {} : { options: mergedOptions }),
             });
           };
           for (const entry of existing) mergeOne(entry);
@@ -537,20 +566,81 @@ const make = Effect.gen(function* () {
               }
             }
           }
+          const summaryModels = mergedModels.map((entry) => {
+            const reasoningDescriptors = entry.options
+              ?.filter((option) => option.role === "reasoning")
+              .map((option) => ({
+                id: option.id,
+                label: option.id,
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: option.values
+                  .filter((value): value is string => typeof value === "string")
+                  .map((value) => ({ id: value, label: value })),
+              }));
+            return {
+              slug: entry.id,
+              name: entry.label ?? entry.id,
+              ...(entry.aliases === undefined || entry.aliases.length === 0
+                ? {}
+                : { aliases: entry.aliases }),
+              ...(reasoningDescriptors === undefined || reasoningDescriptors.length === 0
+                ? {}
+                : { capabilities: { optionDescriptors: reasoningDescriptors } }),
+            };
+          });
           modelAliases = collectProviderModelAliases({
             provider: {
               driver: remoteProvider.driverKind,
-              models: mergedModels.map((entry) => ({
-                slug: entry.id,
-                name: entry.label ?? entry.id,
-                ...(entry.aliases === undefined || entry.aliases.length === 0
-                  ? {}
-                  : { aliases: entry.aliases }),
-              })),
+              models: summaryModels,
             },
             model,
             options,
           });
+          if (!identityIncomplete && options !== undefined && options.length > 0) {
+            const customStringOptions = options.filter(
+              (option) =>
+                typeof option.value === "string" &&
+                option.value.trim().length > 0 &&
+                !isGenericReasoningOptionId(option.id),
+            );
+            if (customStringOptions.length > 0) {
+              const lowerModel = model.toLowerCase();
+              const matchedRemoteModel =
+                mergedModels.find((entry) => matchesRemoteSlug(entry, model)) ??
+                mergedModels.find((entry) => matchesRemoteModel(entry, model)) ??
+                (remoteProvider.driverKind === "antigravity"
+                  ? mergedModels
+                      .filter((entry) => lowerModel.startsWith(`${entry.id.toLowerCase()}-`))
+                      .toSorted((left, right) => right.id.length - left.id.length)[0]
+                  : undefined) ??
+                (() => {
+                  const separator = model.lastIndexOf("-");
+                  if (separator <= 0) return undefined;
+                  const family = model.slice(0, separator);
+                  const suffix = model.slice(separator + 1);
+                  return mergedModels.find(
+                    (entry) =>
+                      matchesRemoteSlug(entry, family) &&
+                      entry.options?.some(
+                        (option) =>
+                          option.role === "reasoning" &&
+                          option.values.some((value) => value === suffix),
+                      ) === true,
+                  );
+                })();
+              const unresolvedOption = customStringOptions.find((selection) => {
+                const descriptor = matchedRemoteModel?.options?.find(
+                  (option) => option.id === selection.id,
+                );
+                return descriptor === undefined || descriptor.role === undefined;
+              });
+              if (unresolvedOption !== undefined) {
+                identityIncomplete = true;
+                incompleteDetail = `Remote capabilities omitted reasoning-option metadata for custom option "${unresolvedOption.id}"`;
+              }
+            }
+          }
         } else {
           modelAliases = collectProviderModelAliases({ provider: undefined, model, options });
           identityIncomplete = true;

@@ -1063,4 +1063,89 @@ describe("OrchestrationPrelaunchPolicy", () => {
       }),
     ).toMatchObject({ allowed: true, active: true });
   });
+
+  it("synthesizes reasoning suffixes from resolved legacy base family slug and aliases", () => {
+    const legacyFamilyProvider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        {
+          slug: "base-family",
+          name: "Base Family",
+          aliases: ["family-alias"],
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "depth_mode",
+                label: "Depth",
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "max", label: "Max" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const legacyAliases = collectProviderModelAliases({
+      provider: legacyFamilyProvider,
+      model: "base-family-legacy",
+      options: [{ id: "depth_mode", value: "max" }],
+    });
+    expect(legacyAliases).toContain("base-family-max");
+    expect(legacyAliases).toContain("family-alias-max");
+    expect(legacyAliases).toContain("base-family-legacy-max");
+
+    const aliasSuffixPolicy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "legacy-family-suffix-pol",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "deny-family-alias-max",
+          effect: "deny",
+          reason: "Alias max variant is blocked.",
+          modelPatterns: ["family-alias-max"],
+        },
+      ],
+    };
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: aliasSuffixPolicy,
+        nowMs,
+        target: {
+          driverKind: ProviderDriverKind.make("antigravity"),
+          providerInstanceId: seatA,
+          model: "base-family-legacy",
+          modelAliases: legacyAliases,
+        },
+      }),
+    ).toMatchObject({
+      allowed: false,
+      kind: "owner_policy_denied",
+      ruleId: "deny-family-alias-max",
+    });
+
+    const advertisedWithoutDescriptorProvider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        ...legacyFamilyProvider.models,
+        {
+          slug: "base-family-preview",
+          name: "Base Family Preview",
+          capabilities: null,
+        },
+      ],
+    };
+    const fallbackAliases = collectProviderModelAliases({
+      provider: advertisedWithoutDescriptorProvider,
+      model: "base-family-preview",
+      options: [{ id: "depth_mode", value: "max" }],
+    });
+    expect(fallbackAliases).toContain("base-family-max");
+    expect(fallbackAliases).toContain("family-alias-max");
+  });
 });

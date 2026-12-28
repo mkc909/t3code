@@ -304,7 +304,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const messageCommandId = CommandId.make(`${commandId}:initial-message`);
         const alreadyHasMessageRun = !replaying
           ? false
-          : (yield* context.threads.hasReceipt(messageCommandId)) ||
+          : (yield* context.threads.hasAcceptedReceipt(messageCommandId, threadId)) ||
             (yield* context.threads.getThreadRecords(threadId, ["runs"]).pipe(
               Effect.map(({ runs }) => runs.some((run) => run.userMessageId === messageId)),
               Effect.mapError(unavailable),

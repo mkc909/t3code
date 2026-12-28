@@ -15013,5 +15013,229 @@ it.layer(layerScheduledPrelaunchPolicyTest)(
         assert.lengthOf(after.runs, 0);
       }),
     );
+
+    it.effect(
+      "holds a queued MCP run when the thread switches to a policy-blocked model before start",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const events = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const threadId = ThreadId.make("mcp-policy-queued-hold-thread");
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "MCP queued policy hold",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "First active turn",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:queued-mcp`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued-mcp`),
+            text: "MCP run waiting on active turn",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const activeRun = before.runs.find((run) => run.status !== "queued")!;
+          const queuedRun = before.runs.find((run) => run.status === "queued")!;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:model-switched`),
+                type: "thread.model-selection-updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...before.thread,
+                  modelSelection: blockedModelSelection,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make(`${threadId}:active-completed`),
+                type: "run.updated",
+                threadId,
+                runId: activeRun.id,
+                occurredAt: now,
+                payload: { ...activeRun, status: "completed", completedAt: now },
+              },
+            ],
+          });
+
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${threadId}:resume`),
+            threadId,
+          });
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const afterQueued = after.runs.find((run) => run.id === queuedRun.id);
+          assert.equal(afterQueued?.status, "queued");
+          assert.isTrue(afterQueued?.queueHeld);
+          const queuedEffects = yield* outbox.listByCommandId(
+            CommandId.make(`command:system:start-queued:${queuedRun.id}`),
+          );
+          assert.equal(
+            queuedEffects.filter((effect) => effect.request.type === "provider-turn.start").length,
+            0,
+          );
+        }),
+    );
+
+    it.effect(
+      "rejects MCP message.dispatch on blocked model under lock while leaving web UI sends unaffected",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("mcp-policy-dispatch-and-web-thread");
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "MCP deny vs web UI allow",
+            modelSelection: blockedModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+
+          const mcpFailure = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`${threadId}:mcp-denied`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:mcp-denied`),
+              text: "Blocked MCP send",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(mcpFailure._tag, "OrchestratorDispatchError");
+          assert.include(String(mcpFailure.cause), "[owner-policy]");
+
+          // Non-MCP user UI sends remain unaffected by MCP prelaunch policy.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:web-allowed`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:web-allowed`),
+            text: "Allowed web UI send",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(after.runs, 1);
+        }),
+    );
+
+    it.effect(
+      "rejects MCP message.dispatch when queueTailModelSelection resolves to a policy-blocked model",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("mcp-policy-queue-tail-thread");
+          const blockedModelSelection = {
+            instanceId: modelSelection.instanceId,
+            model: "blocked-model",
+          } satisfies ModelSelection;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: scheduledPrelaunchPolicyProjectId,
+            title: "MCP queue-tail deny",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "Active allowed run",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:queued-blocked`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued-blocked`),
+            modelSelection: blockedModelSelection,
+            text: "Queued blocked run from UI",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const mcpFailure = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`${threadId}:mcp-tail-denied`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:mcp-tail-denied`),
+              text: "MCP send landing on blocked queue tail",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(mcpFailure._tag, "OrchestratorDispatchError");
+          assert.include(String(mcpFailure.cause), "[owner-policy]");
+        }),
+    );
   },
 );

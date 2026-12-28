@@ -558,6 +558,7 @@ const historyReads = (
     getMessagesById: () =>
       Effect.succeed(new Map(queued === undefined ? [] : [["message:queued", queued]]) as never),
     hasReceipt: () => Effect.succeed(false),
+    hasAcceptedReceipt: () => Effect.succeed(false),
     dispatch: (command) =>
       Effect.sync(() => queued?.dispatched.push(command)).pipe(Effect.as({ sequence: 1 } as never)),
   });
@@ -2156,6 +2157,191 @@ it.effect(
                     delivery: "queued",
                   } as never;
                 }),
+            }),
+          ),
+          Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+          Layer.provide(
+            DocumentText.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provide(NodeCrypto.layer),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments resolves project-root provider snapshot for root threads and maps dispatch-time policy denials",
+  () => {
+    const stored = ChatImageAttachment.make({
+      type: "image",
+      id: "policy-root-image",
+      name: "policy-root.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    });
+    const seatId = ProviderInstanceId.make("codex");
+    const projectRoot = "/workspace/project-root-snapshot";
+    const targetShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(sendTargetId),
+      worktreePath: null,
+      modelSelection: {
+        instanceId: seatId,
+        model: "workspace-only-model",
+        options: [{ id: "depth_mode", value: "high" }],
+      },
+    };
+    const sends: Array<ThreadId> = [];
+    let dispatchErrorMessage: string | undefined;
+    const settingsLayer = ServerSettings.layerTest({
+      providerInstances: {
+        [seatId]: { driver: "codex", enabled: true },
+      },
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "attachment-root-pol",
+        version: "1",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "deny-high-workspace",
+            effect: "deny",
+            reason: "High workspace variant blocked.",
+            modelPatterns: ["workspace-only-model-high"],
+          },
+        ],
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const callSend = () =>
+        server
+          .callTool({
+            name: "t3_thread_send_attachments",
+            arguments: {
+              threadId: sendTargetId,
+              message: "See root attachment.",
+              attachments: [stored],
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Root thread resolves custom reasoning option from the project workspace root snapshot.
+      const deniedFromRootSnapshot = yield* callSend();
+      expect(declaredFailure(deniedFromRootSnapshot)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+
+      // Dispatch-time policy refusal after preflight maps to capability_denied.
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "attachment-root-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          }),
+        ),
+      );
+      dispatchErrorMessage =
+        "[owner-policy] Owner prelaunch policy denied launch (ruleId=deny-high-workspace, effect=deny): Raced model switch.";
+      const deniedAtDispatch = yield* callSend();
+      expect(declaredFailure(deniedAtDispatch)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (projectId) =>
+                Effect.succeedSome({
+                  id: projectId,
+                  workspaceRoot: projectRoot,
+                } as never),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: seatId,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-12-27T00:00:00.000Z",
+                  models: [],
+                  workspaceSnapshots: [
+                    {
+                      cwd: projectRoot,
+                      checkedAt: "2026-12-27T00:00:00.000Z",
+                      slashCommands: [],
+                      skills: [],
+                      models: [
+                        {
+                          slug: "workspace-only-model",
+                          name: "Workspace Only Model",
+                          isCustom: false,
+                          capabilities: {
+                            optionDescriptors: [
+                              {
+                                id: "depth_mode",
+                                label: "Depth Mode",
+                                type: "select",
+                                role: "reasoning",
+                                options: [{ id: "high", label: "High" }],
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === sendTargetId ? targetShell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(targetShell),
+                  messages: [{ attachments: [stored] }],
+                } as never),
+              sendToThread: (input) =>
+                dispatchErrorMessage !== undefined
+                  ? Effect.fail({
+                      _tag: "OrchestratorDispatchError",
+                      commandId: input.commandId,
+                      commandType: "message.dispatch",
+                      cause: dispatchErrorMessage,
+                    } as never)
+                  : Effect.sync(() => {
+                      sends.push(input.threadId);
+                      return {
+                        message: { attachments: input.attachments },
+                        run: { id: RunId.make("run:attachment-root-allowed"), status: "queued" },
+                        delivery: "queued",
+                      } as never;
+                    }),
             }),
           ),
           Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
