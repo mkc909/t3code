@@ -1170,4 +1170,53 @@ describe("OrchestrationPrelaunchPolicy", () => {
     expect(aliasVariantAliases).toContain("family-alias");
     expect(aliasVariantAliases).toContain("family-alias-max");
   });
+
+  it("keeps extraNames as policy candidates without letting names hijack alias or slug lookup", () => {
+    const provider = {
+      driver: ProviderDriverKind.make("codex"),
+      models: [
+        {
+          slug: "Model-X",
+          name: "Shared Label",
+          extraNames: ["Alt Label"],
+          aliases: ["x-alias"],
+          capabilities: null,
+        },
+        {
+          slug: "model-y",
+          name: "Model Y",
+          aliases: ["Shared Label", "model-x-alias"],
+          capabilities: null,
+        },
+        {
+          slug: "model-x-alias",
+          name: "Model X Alias Slug",
+          capabilities: null,
+        },
+      ],
+    };
+    const sharedAliases = collectProviderModelAliases({
+      provider,
+      model: "Shared Label",
+    });
+    expect(sharedAliases).toContain("model-y");
+    expect(sharedAliases).not.toContain("Model-X");
+
+    const xAliases = collectProviderModelAliases({
+      provider,
+      model: "model-x",
+    });
+    expect(xAliases).toContain("model-x");
+    expect(xAliases).toContain("Shared Label");
+    expect(xAliases).toContain("Alt Label");
+    expect(xAliases).not.toContain("model-y");
+
+    const slugWinsAliases = collectProviderModelAliases({
+      provider,
+      model: "MODEL-X-ALIAS",
+    });
+    expect(slugWinsAliases).toContain("MODEL-X-ALIAS");
+    expect(slugWinsAliases).toContain("Model X Alias Slug");
+    expect(slugWinsAliases).not.toContain("model-y");
+  });
 });

@@ -395,6 +395,7 @@ const make = Effect.gen(function* () {
           readonly roleConflict?: true | undefined;
         };
         type MergedRemoteModel = Omit<RemoteModel, "options"> & {
+          readonly labels?: ReadonlyArray<string> | undefined;
           readonly options?: ReadonlyArray<MergedRemoteOption> | undefined;
         };
         const mergeRemoteOptions = (
@@ -428,6 +429,23 @@ const make = Effect.gen(function* () {
           for (const option of incoming ?? []) mergeOption(option);
           return [...byId.values()];
         };
+        const mergeCaseInsensitiveValues = (
+          ...lists: ReadonlyArray<ReadonlyArray<string>>
+        ): Array<string> => {
+          const seen = new Set<string>();
+          const out: Array<string> = [];
+          for (const list of lists) {
+            for (const raw of list) {
+              const trimmed = raw.trim();
+              if (trimmed.length === 0) continue;
+              const key = trimmed.toLowerCase();
+              if (seen.has(key)) continue;
+              seen.add(key);
+              out.push(trimmed);
+            }
+          }
+          return out;
+        };
         const mergeRemoteModels = (
           existing: ReadonlyArray<MergedRemoteModel>,
           incoming: ReadonlyArray<MergedRemoteModel>,
@@ -437,31 +455,36 @@ const make = Effect.gen(function* () {
             const key = entry.id.toLowerCase();
             const prev = byId.get(key);
             if (prev === undefined) {
+              const labels = mergeCaseInsensitiveValues(
+                entry.labels ?? [],
+                entry.label === undefined ? [] : [entry.label],
+              );
+              const aliases = mergeCaseInsensitiveValues(entry.aliases ?? []);
               const normalizedOptions = mergeRemoteOptions(undefined, entry.options);
+              const { aliases: _aliases, ...entryRest } = entry;
               byId.set(key, {
-                ...entry,
+                ...entryRest,
+                ...(labels.length === 0 ? {} : { labels }),
+                ...(aliases.length === 0 ? {} : { aliases }),
                 ...(normalizedOptions === undefined ? {} : { options: normalizedOptions }),
               });
               return;
             }
-            const extraAliases: Array<string> = [];
-            if (entry.id !== prev.id) extraAliases.push(entry.id);
-            if (
-              prev.label !== undefined &&
-              entry.label !== undefined &&
-              prev.label.toLowerCase() !== entry.label.toLowerCase()
-            ) {
-              extraAliases.push(entry.label);
-            }
-            const mergedAliases = [
-              ...new Set([...(prev.aliases ?? []), ...(entry.aliases ?? []), ...extraAliases]),
-            ];
+            const mergedLabels = mergeCaseInsensitiveValues(
+              prev.labels ?? (prev.label === undefined ? [] : [prev.label]),
+              entry.labels ?? (entry.label === undefined ? [] : [entry.label]),
+            );
+            const mergedAliases = mergeCaseInsensitiveValues(
+              prev.aliases ?? [],
+              entry.aliases ?? [],
+            );
             const mergedOptions = mergeRemoteOptions(prev.options, entry.options);
             byId.set(key, {
               ...prev,
               ...(prev.label === undefined && entry.label !== undefined
                 ? { label: entry.label }
                 : {}),
+              ...(mergedLabels.length === 0 ? {} : { labels: mergedLabels }),
               ...(mergedAliases.length === 0 ? {} : { aliases: mergedAliases }),
               ...(mergedOptions === undefined ? {} : { options: mergedOptions }),
             });
@@ -628,9 +651,14 @@ const make = Effect.gen(function* () {
                   .filter((value): value is string => typeof value === "string")
                   .map((value) => ({ id: value, label: value })),
               }));
+            const primaryName = entry.label ?? entry.id;
+            const extraNames = entry.labels?.filter(
+              (label) => label.toLowerCase() !== primaryName.toLowerCase(),
+            );
             return {
               slug: entry.id,
-              name: entry.label ?? entry.id,
+              name: primaryName,
+              ...(extraNames === undefined || extraNames.length === 0 ? {} : { extraNames }),
               ...(entry.aliases === undefined || entry.aliases.length === 0
                 ? {}
                 : { aliases: entry.aliases }),

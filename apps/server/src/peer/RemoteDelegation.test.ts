@@ -5202,3 +5202,160 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "remote delegation preserves merged display labels as policy candidates without hijacking advertised aliases in either catalog order",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const remoteSeatId = ProviderInstanceId.make("remote-label-order-parity-seat");
+        const remoteProvider: ServerProvider = {
+          instanceId: remoteSeatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "Model-X",
+              name: "Shared Label",
+              aliases: ["x-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "model-y",
+              name: "Model Y",
+              aliases: ["Shared Label"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [remoteProvider]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        let entryOrder: "ab" | "ba" = "ab";
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, (input, next) =>
+          next().pipe(
+            Effect.map((capabilities) => {
+              const isSearch = typeof input.search === "string" && input.search.length > 0;
+              const entryA = {
+                id: "Model-X",
+                label: "Shared Label",
+                aliases: ["x-alias"],
+              };
+              const entryB = {
+                id: "model-x",
+                label: "Alt Label",
+              };
+              const modelY = {
+                id: "model-y",
+                label: "Model Y",
+                aliases: ["Shared Label"],
+              };
+              const models =
+                entryOrder === "ab"
+                  ? isSearch
+                    ? [entryB, modelY]
+                    : [entryA, entryB, modelY]
+                  : isSearch
+                    ? [entryA, modelY]
+                    : [entryB, entryA, modelY];
+              return {
+                ...capabilities,
+                providers: capabilities.providers.map((provider) =>
+                  provider.providerInstanceId !== remoteSeatId
+                    ? provider
+                    : {
+                        ...provider,
+                        omittedModels: 0,
+                        catalogFiltered: false,
+                        models,
+                      },
+                ),
+              };
+            }),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const setDenyPattern = (ruleId: string, pattern: string) =>
+          a.settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "remote-label-order-parity-pol",
+              version: "1",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: ruleId,
+                  effect: "deny",
+                  reason: `Blocked by ${pattern}.`,
+                  modelPatterns: [pattern],
+                },
+              ],
+            },
+          });
+
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const sharedDenied = yield* a.call("delegate_task", {
+            task: `Shared Label must resolve to model-y in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Shared Label",
+            },
+          });
+          expect(sharedDenied.isError).toBe(true);
+          expect(JSON.stringify(sharedDenied.content)).toContain("deny-model-y");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+
+          for (const requestedX of ["model-x", "Model-X"]) {
+            for (const labelPattern of ["Alt Label", "Shared Label"]) {
+              yield* setDenyPattern("deny-label", labelPattern);
+              const xDenied = yield* a.call("delegate_task", {
+                task: `${requestedX} must match ${labelPattern} in order ${order}.`,
+                mode: "async",
+                target: {
+                  environmentId: box.environmentId,
+                  providerInstanceId: remoteSeatId,
+                  model: requestedX,
+                },
+              });
+              expect(xDenied.isError).toBe(true);
+              expect(JSON.stringify(xDenied.content)).toContain("deny-label");
+              expect(yield* Ref.get(thread.launched)).toBeNull();
+            }
+          }
+        }
+
+        for (const order of ["ab", "ba"] as const) {
+          entryOrder = order;
+          yield* setDenyPattern("deny-model-y", "model-y");
+          const xAllowed = yield* a.call("delegate_task", {
+            task: `Model-X must remain allowed when only model-y is denied in order ${order}.`,
+            mode: "async",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: remoteSeatId,
+              model: "Model-X",
+            },
+          });
+          expect(xAllowed.isError, JSON.stringify(xAllowed.content)).toBe(false);
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

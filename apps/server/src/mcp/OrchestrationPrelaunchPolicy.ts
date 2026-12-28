@@ -148,6 +148,7 @@ export function collectModelCandidates(
 type ProviderModelSummary = {
   readonly slug: string;
   readonly name: string;
+  readonly extraNames?: ReadonlyArray<string> | undefined;
   readonly aliases?: ReadonlyArray<string> | undefined;
   readonly capabilities?: ServerProvider["models"][number]["capabilities"];
 };
@@ -164,6 +165,7 @@ function findAdvertisedProviderModel(
   if (provider === undefined) return undefined;
   return (
     provider.models.find((candidate) => candidate.slug === model) ??
+    provider.models.find((candidate) => candidate.slug.toLowerCase() === model.toLowerCase()) ??
     provider.models.find((candidate) =>
       candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
     )
@@ -196,7 +198,9 @@ function findSuffixedBaseModel(
   if (separator <= 0) return undefined;
   const family = model.slice(0, separator);
   const value = model.slice(separator + 1);
-  const baseModel = provider.models.find((candidate) => candidate.slug === family);
+  const baseModel =
+    provider.models.find((candidate) => candidate.slug === family) ??
+    provider.models.find((candidate) => candidate.slug.toLowerCase() === family.toLowerCase());
   if (baseModel === undefined) return undefined;
   const hasMatchingReasoningOption = baseModel.capabilities?.optionDescriptors?.some(
     (descriptor) =>
@@ -317,7 +321,12 @@ export function collectProviderModelAliases(input: {
   for (const seed of seeds) {
     const advertised = findAdvertisedProviderModel(input.provider, seed);
     if (advertised !== undefined) {
-      extras.push(advertised.slug, advertised.name, ...(advertised.aliases ?? []));
+      extras.push(
+        advertised.slug,
+        advertised.name,
+        ...(advertised.extraNames ?? []),
+        ...(advertised.aliases ?? []),
+      );
     }
     const legacyAntigravityBase =
       findLegacyAntigravityBaseModel(input.provider, advertised?.slug ?? seed) ??
@@ -328,13 +337,19 @@ export function collectProviderModelAliases(input: {
       extras.push(
         legacyAntigravityBase.slug,
         legacyAntigravityBase.name,
+        ...(legacyAntigravityBase.extraNames ?? []),
         ...(legacyAntigravityBase.aliases ?? []),
       );
     }
     const suffixedBase =
       advertised === undefined ? findSuffixedBaseModel(input.provider, seed) : undefined;
     if (suffixedBase !== undefined) {
-      extras.push(suffixedBase.slug, suffixedBase.name, ...(suffixedBase.aliases ?? []));
+      extras.push(
+        suffixedBase.slug,
+        suffixedBase.name,
+        ...(suffixedBase.extraNames ?? []),
+        ...(suffixedBase.aliases ?? []),
+      );
     }
     const advertisedHasReasoningDescriptor =
       advertised?.capabilities?.optionDescriptors?.some(
