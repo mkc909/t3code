@@ -6610,7 +6610,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
 
     it.effect(
-      "emits catalogFiltered only when hiddenModels or policy removes models matching the query",
+      "emits catalogFiltered only when hiddenModels or policy removes an exact slug or alias match",
       () =>
         Effect.gen(function* () {
           const agDriver = ProviderDriverKind.make("antigravity");
@@ -6635,6 +6635,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               {
                 slug: "hidden-target",
                 name: "Hidden Target",
+                aliases: ["hidden-target-alias"],
                 isCustom: false,
                 capabilities: null,
               },
@@ -6727,7 +6728,31 @@ describe("OrchestratorMcpService provider resolution", () => {
                 .catalogFiltered,
             );
 
-            const matchPolicy = yield* service.capabilities(scope, { search: "policy-blocked" });
+            const matchHiddenAlias = yield* service.capabilities(scope, {
+              search: "hidden-target-alias",
+            });
+            assert.equal(
+              matchHiddenAlias.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+              true,
+            );
+            assert.isUndefined(
+              matchHiddenAlias.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
+            );
+
+            const matchHiddenSubstring = yield* service.capabilities(scope, { search: "hidden" });
+            assert.isUndefined(
+              matchHiddenSubstring.providers.find(
+                (provider) => provider.providerInstanceId === hiddenSeat,
+              )!.catalogFiltered,
+            );
+
+            const matchPolicy = yield* service.capabilities(scope, {
+              search: "policy-blocked-model",
+            });
             assert.equal(
               matchPolicy.providers.find((provider) => provider.providerInstanceId === policySeat)!
                 .catalogFiltered,
@@ -6736,6 +6761,15 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.isUndefined(
               matchPolicy.providers.find((provider) => provider.providerInstanceId === hiddenSeat)!
                 .catalogFiltered,
+            );
+
+            const matchPolicySubstring = yield* service.capabilities(scope, {
+              search: "policy-blocked",
+            });
+            assert.isUndefined(
+              matchPolicySubstring.providers.find(
+                (provider) => provider.providerInstanceId === policySeat,
+              )!.catalogFiltered,
             );
 
             const matchVisibleHidden = yield* service.capabilities(scope, {

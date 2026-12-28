@@ -415,13 +415,12 @@ const make = Effect.gen(function* () {
           for (const entry of incoming) mergeOne(entry);
           return [...byId.values()];
         };
-        const matchesRemoteModel = (entry: RemoteModel, candidate: string) => {
-          const lower = candidate.toLowerCase();
-          return (
-            entry.id.toLowerCase() === lower ||
-            (entry.aliases?.some((alias) => alias.toLowerCase() === lower) ?? false)
-          );
-        };
+        const matchesRemoteSlug = (entry: RemoteModel, candidate: string) =>
+          entry.id.toLowerCase() === candidate.toLowerCase();
+        const matchesRemoteModel = (entry: RemoteModel, candidate: string) =>
+          matchesRemoteSlug(entry, candidate) ||
+          (entry.aliases?.some((alias) => alias.toLowerCase() === candidate.toLowerCase()) ??
+            false);
         const remoteProviders =
           resolvedRemote?.remoteProviders ??
           (yield* forwarding
@@ -460,10 +459,14 @@ const make = Effect.gen(function* () {
                 };
               }),
             );
-          if (omitted || !mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
+          const hasModelMatch = () =>
+            mergedModels.some((entry) => matchesRemoteModel(entry, model));
+          const hasExactSlugMatch = () =>
+            mergedModels.some((entry) => matchesRemoteSlug(entry, model));
+          if (!hasModelMatch() || (!hasExactSlugMatch() && (omitted || initialCatalogFiltered))) {
             const modelSearch = yield* fetchSearch(model);
             mergedModels = mergeRemoteModels(mergedModels, modelSearch.models);
-            if (!mergedModels.some((entry) => matchesRemoteModel(entry, model))) {
+            if (!hasModelMatch()) {
               identityIncomplete = true;
               incompleteDetail =
                 modelSearch.omittedModels > 0
@@ -471,6 +474,16 @@ const make = Effect.gen(function* () {
                   : modelSearch.catalogFiltered
                     ? "Remote capabilities filtered the target model from the catalog before confirming its identity"
                     : "Remote capabilities did not advertise the target model identity";
+            } else if (!hasExactSlugMatch()) {
+              if (modelSearch.omittedModels > 0) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities search was truncated before confirming canonical model identity";
+              } else if (modelSearch.catalogFiltered) {
+                identityIncomplete = true;
+                incompleteDetail =
+                  "Remote capabilities filtered an exact matching model before confirming canonical model identity";
+              }
             }
           }
           if (

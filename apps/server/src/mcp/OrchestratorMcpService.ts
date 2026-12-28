@@ -390,12 +390,7 @@ function listCapabilityModels(input: {
   const catalogFiltered =
     input.searchTerms.length === 0
       ? filteredOut.length > 0
-      : filteredOut.some(
-          (model) =>
-            exactRank(model) < 3 ||
-            input.searchTerms.every((term) => modelText(model).includes(term)) ||
-            (modelTerms.length > 0 && modelTerms.every((term) => modelText(model).includes(term))),
-        );
+      : filteredOut.some((model) => isExact(model.slug) || (model.aliases?.some(isExact) ?? false));
   if (modelTerms.length > 0) {
     const matches = visible
       .filter((model) => {

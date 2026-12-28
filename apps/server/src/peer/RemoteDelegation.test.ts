@@ -3760,3 +3760,243 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "remote delegation fails closed when a visible alias shadows a hidden canonical model",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const shadowedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-alias-shadowed"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              aliases: ["shared-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "shared-name",
+              name: "Blocked Canonical",
+              aliases: ["blocked-alias"],
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [shadowedProvider], {
+          providerModelPreferences: {
+            [shadowedProvider.instanceId]: {
+              hiddenModels: ["shared-name"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "alias-shadow-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked canonical alias.",
+                modelPatterns: ["blocked-alias"],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Should fail closed when a visible alias shadows a hidden canonical model.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: shadowedProvider.instanceId,
+            model: "shared-name",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-blocked-alias");
+        expect(JSON.stringify(denied.content)).toContain("filtered");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation allows a visible alias when only an unrelated substring model is hidden",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const unrelatedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-alias-unrelated-hidden"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "visible-model",
+              name: "Visible Model",
+              aliases: ["shared-name"],
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "shared-name-unrelated",
+              name: "Unrelated Hidden Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [unrelatedProvider], {
+          providerModelPreferences: {
+            [unrelatedProvider.instanceId]: {
+              hiddenModels: ["shared-name-unrelated"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "alias-unrelated-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-alias",
+                effect: "deny",
+                reason: "Blocked canonical alias.",
+                modelPatterns: ["blocked-alias"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Should succeed when only an unrelated substring model is hidden.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: unrelatedProvider.instanceId,
+            model: "shared-name",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation allows an Antigravity model when only a substring-overlapping model is hidden",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const prefixOverlapProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("ag-prefix-overlap"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "allowed-model",
+              name: "Allowed Model",
+              isCustom: false,
+              capabilities: null,
+            },
+            {
+              slug: "allowed-secret-legacy",
+              name: "Allowed Secret Legacy",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [prefixOverlapProvider], {
+          providerModelPreferences: {
+            [prefixOverlapProvider.instanceId]: {
+              hiddenModels: ["allowed-secret-legacy"],
+              modelOrder: [],
+            },
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "prefix-overlap-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-blocked-model",
+                effect: "deny",
+                reason: "Blocked model.",
+                modelPatterns: ["blocked-model"],
+              },
+            ],
+          },
+        });
+        const allowed = yield* a.call("delegate_task", {
+          task: "Should succeed when only a substring-overlapping Antigravity model is hidden.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: prefixOverlapProvider.instanceId,
+            model: "allowed-model",
+          },
+        });
+        expect(allowed.isError, JSON.stringify(allowed.content)).toBe(false);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
