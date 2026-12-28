@@ -1679,6 +1679,9 @@ it.effect("gives outside clients an upload URL on the origin their request reach
         McpHttpServer.layerAttachmentToolkit,
       ).pipe(
         Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({

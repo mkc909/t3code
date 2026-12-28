@@ -500,8 +500,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 modelAliases: collectProviderModelAliases({
                   provider: matchingProvider,
                   model: modelSelection.model,
+                  options: modelSelection.options,
                 }),
-                role: input.delegatedRole,
+                role: linkOrigin === undefined ? undefined : input.delegatedRole,
                 projectId,
               },
             });

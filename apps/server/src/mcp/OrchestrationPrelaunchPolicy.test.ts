@@ -946,4 +946,121 @@ describe("OrchestrationPrelaunchPolicy", () => {
       }),
     ).toMatchObject({ allowed: true, active: true, evaluatedRuleCount: 0 });
   });
+
+  it("synthesizes reasoning option suffix aliases without false positives on non-reasoning options", () => {
+    const suffixPolicy: OrchestrationPrelaunchPolicy = {
+      enabled: true,
+      policyId: "suffix-options-pol",
+      version: "1",
+      onExpired: "fail_closed",
+      rules: [
+        {
+          id: "deny-high-suffix",
+          effect: "deny",
+          reason: "High reasoning variants are blocked.",
+          modelPatterns: ["*-high"],
+        },
+      ],
+    };
+
+    const genericAliases = collectProviderModelAliases({
+      provider: {
+        driver: driverA,
+        models: [
+          {
+            slug: "base-family",
+            name: "Base Family",
+            aliases: ["family-alias"],
+            capabilities: null,
+          },
+        ],
+      },
+      model: "base-family",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+    expect(genericAliases).toContain("base-family-high");
+    expect(genericAliases).toContain("family-alias-high");
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: suffixPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "base-family",
+          modelAliases: genericAliases,
+        },
+      }),
+    ).toMatchObject({ allowed: false, kind: "owner_policy_denied", ruleId: "deny-high-suffix" });
+
+    const descriptorProvider = {
+      driver: driverA,
+      models: [
+        {
+          slug: "custom-model",
+          name: "Custom Model",
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "depth_mode",
+                label: "Depth",
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const descriptorAliases = collectProviderModelAliases({
+      provider: descriptorProvider,
+      model: "custom-model",
+      options: [{ id: "depth_mode", value: "high" }],
+    });
+    expect(descriptorAliases).toContain("custom-model-high");
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: suffixPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "custom-model",
+          modelAliases: descriptorAliases,
+        },
+      }),
+    ).toMatchObject({ allowed: false, kind: "owner_policy_denied", ruleId: "deny-high-suffix" });
+
+    const alreadySuffixed = collectProviderModelAliases({
+      provider: undefined,
+      model: "base-family-high",
+      options: [{ id: "effort", value: "high" }],
+    });
+    expect(alreadySuffixed).not.toContain("base-family-high-high");
+
+    const nonReasoningAliases = collectProviderModelAliases({
+      provider: descriptorProvider,
+      model: "custom-model",
+      options: [
+        { id: "agent", value: "high" },
+        { id: "thought_level", value: "high" },
+        { id: "effort", value: true },
+      ],
+    });
+    expect(nonReasoningAliases).not.toContain("custom-model-high");
+    expect(nonReasoningAliases).not.toContain("custom-model-true");
+    expect(
+      evaluatePrelaunchPolicy({
+        policy: suffixPolicy,
+        nowMs,
+        target: {
+          driverKind: driverA,
+          providerInstanceId: seatA,
+          model: "custom-model",
+          modelAliases: nonReasoningAliases,
+        },
+      }),
+    ).toMatchObject({ allowed: true, active: true });
+  });
 });

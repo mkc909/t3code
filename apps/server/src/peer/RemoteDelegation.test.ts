@@ -695,6 +695,7 @@ const makeLaptop = (
     input: { readonly search?: string | undefined },
     next: () => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
   ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>,
+  localProviders: ReadonlyArray<ServerProvider> = [],
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -791,7 +792,9 @@ const makeLaptop = (
       Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(layerThreads),
       Layer.provide(
-        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(localProviders),
+        }),
       ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -4322,6 +4325,76 @@ it.effect(
         expect(denied.isError).toBe(true);
         expect(JSON.stringify(denied.content)).toContain("capability_denied");
         expect(JSON.stringify(denied.content)).toContain("model-identity metadata");
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "remote delegation does not use a colliding local provider driver when remote capabilities omit the instance",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const collidingInstanceId = ProviderInstanceId.make("shared-custom-seat");
+        const localCollidingProvider: ServerProvider = {
+          instanceId: collidingInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          models: [
+            {
+              slug: "local-codex-model",
+              name: "Local Codex Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, []);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, undefined, [
+          localCollidingProvider,
+        ]);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "remote-colliding-seat-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-antigravity-driver",
+                effect: "deny",
+                reason: "Antigravity driver is blocked.",
+                drivers: [ProviderDriverKind.make("antigravity")],
+              },
+            ],
+          },
+        });
+        const denied = yield* a.call("delegate_task", {
+          task: "Must fail closed without using local codex collision.",
+          mode: "async",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: collidingInstanceId,
+            model: "remote-model",
+          },
+        });
+        expect(denied.isError).toBe(true);
+        expect(JSON.stringify(denied.content)).toContain("capability_denied");
+        expect(JSON.stringify(denied.content)).toContain("deny-antigravity-driver");
         expect(yield* Ref.get(thread.launched)).toBeNull();
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

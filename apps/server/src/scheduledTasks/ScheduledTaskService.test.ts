@@ -31,7 +31,10 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorDispatchError,
+  OrchestratorProjectionError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -2014,6 +2017,89 @@ it.effect(
         assert.include(run.task.lastRunError ?? "", "[owner-policy]");
         assert.include(run.task.lastRunError ?? "", "deny-blocked-project");
         assert.deepEqual(sentProjects, [allowedProjectId]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "fails closed without sending when reading bound thread state errors under prelaunch policy",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:sched-shell-err");
+      const threadId = ThreadId.make("thread:sched-shell-err");
+      const seatId = ProviderInstanceId.make("seat-alpha");
+      let sendCalls = 0;
+      const settingsLayer = ServerSettings.layerTest({
+        providerInstances: {
+          [seatId]: { driver: "codex", enabled: true },
+        },
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "sched-shell-err-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [],
+        },
+      });
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.fail(
+                  new OrchestratorProjectionError({
+                    threadId: id,
+                    cause: new Error("simulated db failure"),
+                  }),
+                ),
+              sendToThread: () =>
+                Effect.sync(() => {
+                  sendCalls += 1;
+                  return {
+                    commandId: CommandId.make("cmd:unreachable"),
+                    run: { id: "run:unreachable", status: "queued" },
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+        Layer.provideMerge(settingsLayer),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const created = yield* service.upsert({
+          title: "Bound shell error task",
+          prompt: "Run bound shell error check",
+          enabled: true,
+          schedule: { type: "once", runAt: "2099-01-01T00:00:00.000Z" },
+          projectId,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: seatId, model: "allowed-model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE scheduled_tasks SET thread_id = ${threadId} WHERE task_id = ${created.task.id}`;
+        const run = yield* service.runNow({ id: created.task.id });
+        assert.equal(run.threadId, null);
+        assert.equal(run.task.lastRunStatus, "failed");
+        assert.include(
+          run.task.lastRunError ?? "",
+          "Could not read bound thread state for scheduled task prelaunch policy.",
+        );
+        assert.equal(sendCalls, 0);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

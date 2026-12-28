@@ -271,6 +271,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             modelAliases: collectProviderModelAliases({
               provider: matchingProvider,
               model: modelSelection.model,
+              options: modelSelection.options,
             }),
             projectId: thread.projectId,
           },

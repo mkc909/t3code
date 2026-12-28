@@ -55,7 +55,6 @@ import {
   evaluatePrelaunchPolicy,
   logPrelaunchPolicyWarningIfStale,
   prelaunchPolicyFailure,
-  resolveProviderDriverKind,
 } from "../mcp/OrchestrationPrelaunchPolicy.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -429,16 +428,7 @@ const make = Effect.gen(function* () {
         const remoteProvider = remoteProviders.find(
           (provider) => provider.providerInstanceId === instanceId,
         );
-        const localProvider =
-          remoteProvider !== undefined
-            ? undefined
-            : (yield* providerRegistry.getProviders).find(
-                (provider) => provider.instanceId === instanceId,
-              );
-        const driverKind =
-          remoteProvider?.driverKind ??
-          target.driverKind ??
-          resolveProviderDriverKind(localProvider, settings, instanceId);
+        const driverKind = remoteProvider?.driverKind;
         let modelAliases: ReadonlyArray<string>;
         let identityIncomplete = false;
         let incompleteDetail = "";
@@ -559,9 +549,10 @@ const make = Effect.gen(function* () {
               })),
             },
             model,
+            options,
           });
         } else {
-          modelAliases = collectProviderModelAliases({ provider: localProvider, model });
+          modelAliases = collectProviderModelAliases({ provider: undefined, model, options });
           identityIncomplete = true;
           incompleteDetail = "Remote capabilities did not include the target provider catalog";
         }

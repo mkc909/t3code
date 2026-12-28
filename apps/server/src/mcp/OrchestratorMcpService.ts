@@ -1848,6 +1848,7 @@ const make = Effect.gen(function* () {
                   provider: candidate,
                   model: requestedModel,
                   extraValues: [antigravityTarget?.model],
+                  options: input.target?.options,
                 }),
                 role: input.role,
                 projectId: input.parent.thread.projectId,
@@ -1872,6 +1873,7 @@ const make = Effect.gen(function* () {
                 modelAliases: collectProviderModelAliases({
                   provider: candidate,
                   model: inheritedModel,
+                  options: input.parent.thread.modelSelection.options,
                 }),
                 role: input.role,
                 projectId: input.parent.thread.projectId,
@@ -2073,6 +2075,7 @@ const make = Effect.gen(function* () {
             provider,
             model,
             extraValues: [requestedModel, antigravityTarget?.model],
+            options,
           }),
           role: input.role,
           projectId: input.parent.thread.projectId,
@@ -2788,6 +2791,7 @@ const make = Effect.gen(function* () {
           modelAliases: collectProviderModelAliases({
             provider,
             model: modelSelection.model,
+            options: modelSelection.options,
           }),
           projectId,
         },
@@ -3834,6 +3838,7 @@ const make = Effect.gen(function* () {
                       modelAliases: collectProviderModelAliases({
                         provider: dispatchProvider,
                         model: resolvedModelSelection.model,
+                        options: resolvedModelSelection.options,
                       }),
                       projectId: parent.thread.projectId,
                     },
@@ -4162,6 +4167,52 @@ const make = Effect.gen(function* () {
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "thread-send",
+      });
+      const isRetryOfAcceptedSend =
+        input.clientRequestId !== undefined && (yield* threadManagement.hasReceipt(commandId));
+      if (!isRetryOfAcceptedSend) {
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        if (settings.orchestrationPrelaunchPolicy.enabled) {
+          const matchingProvider = withWorkspaceModels(
+            yield* loadProviders,
+            yield* parentWorkspaceCwd(target),
+          ).find((provider) => provider.instanceId === target.thread.modelSelection.instanceId);
+          const decision = evaluatePrelaunchPolicy({
+            policy: settings.orchestrationPrelaunchPolicy,
+            nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+            target: {
+              driverKind: resolveProviderDriverKind(
+                matchingProvider,
+                settings,
+                target.thread.modelSelection.instanceId,
+              ),
+              providerInstanceId: target.thread.modelSelection.instanceId,
+              model: target.thread.modelSelection.model,
+              modelAliases: collectProviderModelAliases({
+                provider: matchingProvider,
+                model: target.thread.modelSelection.model,
+                options: target.thread.modelSelection.options,
+              }),
+              projectId: target.thread.projectId,
+            },
+          });
+          yield* logPrelaunchPolicyWarningIfStale(decision, {
+            surface: "t3_thread_send",
+            providerInstanceId: target.thread.modelSelection.instanceId,
+            model: target.thread.modelSelection.model,
+            projectId: target.thread.projectId,
+          });
+          if (!decision.allowed) {
+            return yield* prelaunchPolicyFailure(decision);
+          }
+        }
+      }
       const messageId = stableOperationMessageId({
         scope,
         requestKey: key,
@@ -4170,11 +4221,7 @@ const make = Effect.gen(function* () {
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId,
           threadId: input.threadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.

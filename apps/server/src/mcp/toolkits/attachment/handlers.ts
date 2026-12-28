@@ -5,14 +5,24 @@ import {
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
-import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { isThreadManagementError, threadManagementFailure } from "../../OrchestratorMcpService.ts";
+import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import {
+  collectProviderModelAliases,
+  evaluatePrelaunchPolicy,
+  logPrelaunchPolicyWarningIfStale,
+  prelaunchPolicyFailure,
+  resolveProviderDriverKind,
+} from "../../OrchestrationPrelaunchPolicy.ts";
 import { dispatchFailure, newCommandId, readThread, unavailable } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
 
@@ -95,6 +105,47 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
+            const settings = yield* ServerSettings.ServerSettingsService.pipe(
+              Effect.flatMap((service) => service.getSettings),
+              Effect.mapError(unavailable),
+            );
+            if (settings.orchestrationPrelaunchPolicy.enabled) {
+              const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+              const matchingProvider = OrchestrationMcp.withWorkspaceModels(
+                providers,
+                projection.thread.worktreePath ?? undefined,
+              ).find(
+                (provider) => provider.instanceId === projection.thread.modelSelection.instanceId,
+              );
+              const decision = evaluatePrelaunchPolicy({
+                policy: settings.orchestrationPrelaunchPolicy,
+                nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+                target: {
+                  driverKind: resolveProviderDriverKind(
+                    matchingProvider,
+                    settings,
+                    projection.thread.modelSelection.instanceId,
+                  ),
+                  providerInstanceId: projection.thread.modelSelection.instanceId,
+                  model: projection.thread.modelSelection.model,
+                  modelAliases: collectProviderModelAliases({
+                    provider: matchingProvider,
+                    model: projection.thread.modelSelection.model,
+                    options: projection.thread.modelSelection.options,
+                  }),
+                  projectId: projection.thread.projectId,
+                },
+              });
+              yield* logPrelaunchPolicyWarningIfStale(decision, {
+                surface: "t3_thread_send_attachments",
+                providerInstanceId: projection.thread.modelSelection.instanceId,
+                model: projection.thread.modelSelection.model,
+                projectId: projection.thread.projectId,
+              });
+              if (!decision.allowed) {
+                return yield* prelaunchPolicyFailure(decision);
+              }
+            }
             const attachments = yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),
@@ -119,8 +170,8 @@ export const layer = McpToolAccess.toLayer(
                       code: "orchestration_error",
                       message: error.message,
                     })
-                  : isThreadManagementError(error)
-                    ? threadManagementFailure(error)
+                  : OrchestrationMcp.isThreadManagementError(error)
+                    ? OrchestrationMcp.threadManagementFailure(error)
                     : dispatchFailure(error),
               ),
             );

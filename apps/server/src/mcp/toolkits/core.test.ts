@@ -1725,6 +1725,10 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
@@ -1807,6 +1811,10 @@ it.effect.each([
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -2019,4 +2027,147 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect(
+  "t3_thread_send_attachments enforces prelaunch policy on the target thread model and options",
+  () => {
+    const stored = ChatImageAttachment.make({
+      type: "image",
+      id: "policy-image",
+      name: "policy.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    });
+    const seatId = ProviderInstanceId.make("codex");
+    const targetShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(sendTargetId),
+      modelSelection: {
+        instanceId: seatId,
+        model: "base-model",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    };
+    const sends: Array<ThreadId> = [];
+    const settingsLayer = ServerSettings.layerTest({
+      providerInstances: {
+        [seatId]: { driver: "codex", enabled: true },
+      },
+      orchestrationPrelaunchPolicy: {
+        enabled: true,
+        policyId: "attachment-send-pol",
+        version: "1",
+        onExpired: "fail_closed",
+        rules: [
+          {
+            id: "deny-high-effort",
+            effect: "deny",
+            reason: "High effort models are blocked.",
+            modelPatterns: ["*-high"],
+          },
+        ],
+      },
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const callSend = () =>
+        server
+          .callTool({
+            name: "t3_thread_send_attachments",
+            arguments: {
+              threadId: sendTargetId,
+              message: "See attachment.",
+              attachments: [stored],
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const denied = yield* callSend();
+      expect(declaredFailure(denied)).toMatchObject({ code: "capability_denied" });
+      expect(sends).toEqual([]);
+
+      yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.flatMap((service) =>
+          service.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "attachment-send-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          }),
+        ),
+      );
+      const allowed = yield* callSend();
+      expect(allowed.isError).toBe(false);
+      expect(sends).toEqual([sendTargetId]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: seatId,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-12-27T00:00:00.000Z",
+                  models: [
+                    {
+                      slug: "base-model",
+                      name: "Base Model",
+                      isCustom: false,
+                      capabilities: null,
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === sendTargetId ? targetShell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(targetShell),
+                  messages: [{ attachments: [stored] }],
+                } as never),
+              sendToThread: (input) =>
+                Effect.sync(() => {
+                  sends.push(input.threadId);
+                  return {
+                    message: { attachments: input.attachments },
+                    run: { id: RunId.make("run:attachment-allowed"), status: "queued" },
+                    delivery: "queued",
+                  } as never;
+                }),
+            }),
+          ),
+          Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+          Layer.provide(
+            DocumentText.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provide(NodeCrypto.layer),
+        ),
+      ),
+    );
+  },
 );

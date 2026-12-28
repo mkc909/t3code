@@ -7505,4 +7505,158 @@ describe("OrchestratorMcpService thread stop", () => {
       }).pipe(Effect.provide(layerTest));
     }),
   );
+
+  it.effect(
+    "sendToThread enforces prelaunch policy with reasoning options and replays accepted receipts",
+    () =>
+      Effect.gen(function* () {
+        const targetId = ThreadId.make("thread:send-policy-target");
+        const seatId = ProviderInstanceId.make("codex");
+        const targetShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(targetId),
+          modelSelection: {
+            instanceId: seatId,
+            model: "base-model",
+            options: [{ id: "thought_level", value: "high" }],
+          },
+        };
+        const targetProjection = idleThreadProjection(targetShell);
+        const client: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:send-policy"),
+          requestNamespace: "client:send-policy",
+          thread: undefined,
+          client: { sessionId: "send-policy", label: "Test Client", access: "full-access" },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+          linkedEnvironments: false,
+        };
+        const sent = yield* Ref.make(0);
+        const accepted = yield* Ref.make(false);
+        const provider: ServerProvider = {
+          instanceId: seatId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "test",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-12-27T00:00:00.000Z",
+          models: [
+            {
+              slug: "base-model",
+              name: "Base Model",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        };
+        const settingsLayer = ServerSettings.layerTest({
+          providerInstances: {
+            [seatId]: { driver: "codex", enabled: true },
+          },
+          orchestrationPrelaunchPolicy: {
+            enabled: true,
+            policyId: "send-policy-pol",
+            version: "1",
+            onExpired: "fail_closed",
+            rules: [
+              {
+                id: "deny-high-suffix",
+                effect: "deny",
+                reason: "High variants are blocked.",
+                modelPatterns: ["*-high"],
+              },
+            ],
+          },
+        });
+        const sendResult = {
+          run: { id: RunId.make("run:send-policy-ok"), status: "queued" },
+          delivery: "queued",
+        } as never;
+        const testLayer = layerOrchestratorService.pipe(
+          Layer.provideMerge(settingsLayer),
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(id === targetId ? targetShell : null),
+                getProjectThreadRecords: () => Effect.succeed(targetProjection),
+                hasReceipt: () => Ref.get(accepted),
+                sendToThread: () =>
+                  Ref.update(sent, (count) => count + 1).pipe(Effect.as(sendResult)),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([seatId]),
+              }),
+              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          const denied = yield* mcp
+            .sendToThread(client, {
+              threadId: targetId,
+              message: "blocked send",
+              clientRequestId: "send-policy-req-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "capability_denied");
+          assert.equal(yield* Ref.get(sent), 0);
+
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "2",
+              onExpired: "fail_closed",
+              rules: [],
+            },
+          });
+          const allowed = yield* mcp.sendToThread(client, {
+            threadId: targetId,
+            message: "allowed send",
+            clientRequestId: "send-policy-req-2",
+          });
+          assert.equal(allowed.status, "queued");
+          assert.equal(yield* Ref.get(sent), 1);
+
+          yield* Ref.set(accepted, true);
+          yield* settings.updateSettings({
+            orchestrationPrelaunchPolicy: {
+              enabled: true,
+              policyId: "send-policy-pol",
+              version: "3",
+              onExpired: "fail_closed",
+              rules: [
+                {
+                  id: "deny-high-suffix",
+                  effect: "deny",
+                  reason: "High variants are blocked.",
+                  modelPatterns: ["*-high"],
+                },
+              ],
+            },
+          });
+          const replayed = yield* mcp.sendToThread(client, {
+            threadId: targetId,
+            message: "allowed send",
+            clientRequestId: "send-policy-req-2",
+          });
+          assert.equal(replayed.status, "queued");
+          assert.equal(yield* Ref.get(sent), 2);
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
 });

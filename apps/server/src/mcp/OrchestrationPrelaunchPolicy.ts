@@ -9,6 +9,7 @@ import {
   type ProjectId,
   ProviderDriverKind,
   type ProviderInstanceId,
+  type ProviderOptionSelection,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -205,10 +206,46 @@ function findSuffixedBaseModel(
   return hasMatchingReasoningOption ? baseModel : undefined;
 }
 
+const GENERIC_REASONING_OPTION_IDS = new Set([
+  "effort",
+  "reasoningEffort",
+  "reasoning_effort",
+  "thought_level",
+  "thoughtLevel",
+  "thinking_level",
+  "thinkingLevel",
+  "thinking",
+]);
+
+function collectReasoningOptionSuffixes(
+  advertised: ProviderModelSummary | undefined,
+  options: ReadonlyArray<ProviderOptionSelection> | undefined,
+): ReadonlyArray<string> {
+  if (options === undefined || options.length === 0) return [];
+  const descriptorReasoningIds =
+    advertised?.capabilities?.optionDescriptors
+      ?.filter((descriptor) => descriptor.type === "select" && descriptor.role === "reasoning")
+      .map((descriptor) => descriptor.id) ?? [];
+  const allowedIds =
+    descriptorReasoningIds.length > 0
+      ? new Set(descriptorReasoningIds)
+      : GENERIC_REASONING_OPTION_IDS;
+  const suffixes: Array<string> = [];
+  for (const option of options) {
+    if (!allowedIds.has(option.id)) continue;
+    if (typeof option.value !== "string") continue;
+    const trimmed = option.value.trim();
+    if (trimmed.length === 0) continue;
+    suffixes.push(trimmed);
+  }
+  return suffixes;
+}
+
 export function collectProviderModelAliases(input: {
   readonly provider: PrelaunchPolicyProviderSummary | undefined;
   readonly model: string;
   readonly extraValues?: ReadonlyArray<string | undefined>;
+  readonly options?: ReadonlyArray<ProviderOptionSelection> | undefined;
 }): ReadonlyArray<string> {
   const seeds = collectModelCandidates(input.model, ...(input.extraValues ?? []));
   const extras: Array<string | undefined> = [];
@@ -229,6 +266,21 @@ export function collectProviderModelAliases(input: {
       const suffixedBase = findSuffixedBaseModel(input.provider, seed);
       if (suffixedBase !== undefined) {
         extras.push(suffixedBase.slug, suffixedBase.name, ...(suffixedBase.aliases ?? []));
+      }
+    }
+    const reasoningSuffixes = collectReasoningOptionSuffixes(advertised, input.options);
+    if (reasoningSuffixes.length > 0) {
+      const bases = [
+        seed,
+        ...(advertised === undefined ? [] : [advertised.slug, ...(advertised.aliases ?? [])]),
+      ];
+      for (const suffix of reasoningSuffixes) {
+        const lowerSuffix = `-${suffix.toLowerCase()}`;
+        for (const base of bases) {
+          if (!base.toLowerCase().endsWith(lowerSuffix)) {
+            extras.push(`${base}-${suffix}`);
+          }
+        }
       }
     }
   }

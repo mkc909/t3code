@@ -1748,6 +1748,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelAliases: collectProviderModelAliases({
           provider,
           model: input.modelSelection.model,
+          options: input.modelSelection.options,
         }),
         projectId: input.projectId,
       },

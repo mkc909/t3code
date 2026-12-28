@@ -70,6 +70,7 @@ const clientLaunchHarness = (input: {
   readonly workspaceRoot?: string;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
+  readonly linked?: boolean;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
 }) => {
@@ -124,6 +125,7 @@ const clientLaunchHarness = (input: {
         label: "Claude Code",
         access: input.runtimeModeCeiling,
         hostedAppUrl: input.hostedAppUrl,
+        ...(input.linked === undefined ? {} : { linked: input.linked }),
       },
       issuedAt: 0,
       capabilities: new Set(["orchestration" as const]),
@@ -1761,26 +1763,73 @@ it.effect(
       expect(replaySwappedInvalid.at(-1)?.result).toMatchObject({ code: "model_unavailable" });
       expect(launched).toHaveLength(1);
 
-      // Destination enforces role-scoped policy via delegatedRole.
-      const deniedRoleLaunch = yield* launch({
-        title: "Role denied",
+      // Local callers (linkOrigin === undefined) cannot self-assert delegatedRole.
+      const localSelfAssertedRole = yield* launch({
+        title: "Local self-asserted role denied",
         projectId: harness.projectId,
+        modelSelection: roleOnlyModel,
+        delegatedRole: "review",
+        message: "try self-asserting review",
+      });
+      expect(localSelfAssertedRole.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+      expect(launched).toHaveLength(1);
+
+      // Linked callers (linkOrigin !== undefined) enforce role-scoped policy via delegatedRole.
+      const linkedLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const linkedHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: allowedModel,
+        providers: [provider],
+        launched: linkedLaunched,
+        linked: true,
+        orchestrationPrelaunchPolicy: {
+          enabled: true,
+          policyId: "launch-linked-role-pol",
+          version: "1",
+          onExpired: "fail_closed",
+          rules: [
+            {
+              id: "allow-review-role-only",
+              effect: "allow_only",
+              reason: "Review role required.",
+              modelPatterns: ["role-model"],
+              roles: ["review"],
+            },
+          ],
+        },
+      });
+      const linkedBuilt = yield* Effect.scoped(
+        Layer.build(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provideMerge(linkedHarness.dependencies),
+          ),
+        ),
+      );
+      const linkedToolkit = yield* ProjectToolkit.pipe(Effect.provide(linkedBuilt));
+      const linkedLaunch = (args: Parameters<typeof linkedToolkit.handle<"t3_thread_launch">>[1]) =>
+        linkedToolkit
+          .handle("t3_thread_launch", args)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(linkedBuilt));
+
+      const deniedRoleLaunch = yield* linkedLaunch({
+        title: "Role denied",
+        projectId: linkedHarness.projectId,
         modelSelection: roleOnlyModel,
         delegatedRole: "implementation",
         message: "run impl",
       });
       expect(deniedRoleLaunch.at(-1)?.result).toMatchObject({ code: "capability_denied" });
-      expect(launched).toHaveLength(1);
+      expect(linkedLaunched).toHaveLength(0);
 
-      const allowedRoleLaunch = yield* launch({
+      const allowedRoleLaunch = yield* linkedLaunch({
         title: "Role allowed",
-        projectId: harness.projectId,
+        projectId: linkedHarness.projectId,
         modelSelection: roleOnlyModel,
         delegatedRole: "review",
         message: "run review",
       });
       expect(allowedRoleLaunch.at(-1)?.result).toMatchObject({ modelSelection: roleOnlyModel });
-      expect(launched).toHaveLength(2);
+      expect(linkedLaunched).toHaveLength(1);
     }),
 );
 

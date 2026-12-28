@@ -568,6 +568,7 @@ export const layer = Layer.effect(
             modelAliases: collectProviderModelAliases({
               provider,
               model: input.modelSelection.model,
+              options: input.modelSelection.options,
             }),
             projectId: input.projectId,
           },
@@ -1363,7 +1364,12 @@ export const layer = Layer.effect(
                 return dispatch(projectId);
               }
               return threadManagement.getThreadShell(threadId).pipe(
-                Effect.orElseSucceed(() => null),
+                Effect.mapError((cause) =>
+                  taskError(
+                    "Could not read bound thread state for scheduled task prelaunch policy.",
+                    { taskId: active.id, cause },
+                  ),
+                ),
                 Effect.flatMap((shell) => {
                   const targetProjectId = shell?.projectId ?? projectId;
                   const modelSelection = shell?.modelSelection ?? active.modelSelection;
