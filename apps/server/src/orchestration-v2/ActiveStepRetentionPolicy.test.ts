@@ -191,6 +191,26 @@ it.effect("merges versioned policy file with env overrides and fails closed on e
       assert.isFalse(res.ok);
     }
 
+    // Default policy file disappearing between stat and readFileString fails closed.
+    yield* fs.writeFileString(
+      defaultPolicyPath,
+      JSON.stringify({ schemaVersion: 1, protectedThreadIds: ["thread:keep-me"] }),
+    );
+    const vanishedBetweenStatAndRead = FileSystem.FileSystem.of({
+      ...fs,
+      readFileString: (target) =>
+        target === defaultPolicyPath
+          ? fs.readFileString(path.join(dir, "vanished-before-read.json"))
+          : fs.readFileString(target),
+    });
+    const vanishedResult = yield* resolveActiveStepRetentionPolicy({
+      dbPath,
+      envOverrides: {},
+      fs: vanishedBetweenStatAndRead,
+      path,
+    });
+    assert.isFalse(vanishedResult.ok);
+
     // A directory at the default policy path fails closed.
     const dirPolicyPath = path.join(dir, "dir-policy");
     yield* fs.makeDirectory(dirPolicyPath);

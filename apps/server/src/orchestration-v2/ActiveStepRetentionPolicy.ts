@@ -453,15 +453,12 @@ export const resolveActiveStepRetentionPolicy = Effect.fn("ActiveStepRetentionPo
         Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
       );
       if (!readOutcome.ok) {
-        if (explicitPolicyPath === undefined && isNotFoundError(readOutcome.error)) {
-          // Default file vanished between stat and read.
-        } else {
-          return {
-            ok: false,
-            reason: `Unable to read policy file ${targetPolicyPath}: ${errorMessage(readOutcome.error)}`,
-            policyPath: targetPolicyPath,
-          };
-        }
+        // Fail closed if a policy file disappears or becomes unreadable after stat confirmed it existed.
+        return {
+          ok: false,
+          reason: `Unable to read policy file ${targetPolicyPath}: ${errorMessage(readOutcome.error)}`,
+          policyPath: targetPolicyPath,
+        };
       } else {
         const parsedDoc = parsePolicyDocument(readOutcome.raw, targetPolicyPath);
         if (!parsedDoc.ok) {

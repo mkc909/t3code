@@ -711,13 +711,8 @@ it.effect.each([false, true] as const)(
         yield* TestClock.adjust("2 minutes");
         const received = yield* Deferred.await(captured);
         assert.equal(received.includeActiveThreads, enabled);
-        if (enabled) {
-          assert.deepEqual(received.activeThreadPolicy, DEFAULT_ACTIVE_STEP_RETENTION_POLICY);
-          assert.isAbove(policyStatCalls, 0);
-        } else {
-          assert.isUndefined(received.activeThreadPolicy);
-          assert.equal(policyStatCalls, 0);
-        }
+        assert.deepEqual(received.activeThreadPolicy, DEFAULT_ACTIVE_STEP_RETENTION_POLICY);
+        assert.isAbove(policyStatCalls, 0);
       }).pipe(
         Effect.provide(
           DatabaseStorage.layer.pipe(
@@ -845,6 +840,16 @@ it.effect("reloads versioned retention policy live and keeps deleteOldToolCalls 
     );
 
     let pruneCallsWhenOff = 0;
+    let statCallsWhenOff = 0;
+    const offFs = FileSystem.FileSystem.of({
+      ...fs,
+      stat: (target) => {
+        if (target.endsWith(ACTIVE_STEP_RETENTION_POLICY_FILENAME)) {
+          statCallsWhenOff += 1;
+        }
+        return fs.stat(target);
+      },
+    });
     const offPassDone = yield* Deferred.make<void>();
     const offMaintenance = Layer.succeed(
       ProjectionMaintenance.ProjectionMaintenanceV2,
@@ -871,9 +876,11 @@ it.effect("reloads versioned retention policy live and keeps deleteOldToolCalls 
       yield* TestClock.adjust("2 minutes");
       yield* Deferred.await(offPassDone);
       assert.equal(pruneCallsWhenOff, 0);
+      assert.equal(statCallsWhenOff, 0);
     }).pipe(
       Effect.provide(
         DatabaseStorage.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, offFs)),
           Layer.provide(offMaintenance),
           Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: false })),
           Layer.provideMerge(makeFakePageSqlLayer()),
@@ -895,6 +902,7 @@ it.effect.each([
   "unknown-key",
   "bad-env-compacted",
   "bad-opt-in",
+  "corrupt-default-with-active-off",
 ] as const)("fails closed without crashing on invalid active retention config (%s)", (kind) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -924,11 +932,28 @@ it.effect.each([
       env = { ...env, T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath };
     } else if (kind === "bad-env-compacted") {
       env = { ...env, T3CODE_ACTIVE_COMPACTED_STEP_DAYS: "2" };
+    } else if (kind === "corrupt-default-with-active-off") {
+      yield* fs.writeFileString(policyPath, "{not valid json");
+      env = { T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath };
     } else {
       env = { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "maybe" };
     }
 
-    const captured = yield* Deferred.make<boolean | undefined>();
+    const passDone = yield* Deferred.make<void>();
+    let pruneStepsCalls = 0;
+    const spyFs = FileSystem.FileSystem.of({
+      ...fs,
+      writeFileString: (target, data, options) =>
+        fs
+          .writeFileString(target, data, options)
+          .pipe(
+            Effect.tap(() =>
+              target.endsWith("compacted-at-v2")
+                ? Deferred.succeed(passDone, undefined)
+                : Effect.void,
+            ),
+          ),
+    });
     const maintenanceLayer = Layer.succeed(
       ProjectionMaintenance.ProjectionMaintenanceV2,
       ProjectionMaintenance.ProjectionMaintenanceV2.of({
@@ -940,21 +965,24 @@ it.effect.each([
             reclaimableBytes: 0,
           }),
         purgeDeletedThread: () => Effect.succeed(0),
-        pruneSteps: (options) =>
-          Deferred.succeed(captured, options?.includeActiveThreads).pipe(
-            Effect.as({ deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 }),
-          ),
+        pruneSteps: () =>
+          Effect.sync(() => {
+            pruneStepsCalls += 1;
+            return { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
+          }),
       }),
     );
 
     yield* Effect.gen(function* () {
       yield* DatabaseStorage.DatabaseStorage;
       yield* TestClock.adjust("2 minutes");
-      assert.equal(yield* Deferred.await(captured), false);
+      yield* Deferred.await(passDone);
+      assert.equal(pruneStepsCalls, 0);
       assert.isAbove(warnings.length, 0);
     }).pipe(
       Effect.provide(
         DatabaseStorage.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, spyFs)),
           Layer.provide(maintenanceLayer),
           Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: true })),
           Layer.provideMerge(makeFakePageSqlLayer()),

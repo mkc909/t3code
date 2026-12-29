@@ -271,10 +271,51 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
     }
   });
 
+  const buildCustodyProtectedThread = (policy: ActiveStepRetentionPolicy) => {
+    // Cheap scalar checks run before the recursive shownThreads CTE, and every clause yields 0 or 1.
+    const clauses = [];
+    if (policy.protectArchivedThreads) {
+      clauses.push(sql`thread.archived_at IS NOT NULL`);
+    }
+    if (policy.protectedThreadIds.length > 0) {
+      clauses.push(sql`thread.thread_id IN ${sql.in(policy.protectedThreadIds)}`);
+    }
+    if (policy.protectedProjectIds.length > 0) {
+      clauses.push(sql`thread.project_id IN ${sql.in(policy.protectedProjectIds)}`);
+    }
+    if (policy.protectPinnedThreads) {
+      clauses.push(
+        sql`(CASE WHEN json_valid(thread.payload_json)
+          THEN json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL ELSE 1 END)`,
+      );
+    }
+    clauses.push(protectedThread);
+    const combined = clauses.reduce((acc, clause) => sql`${acc} OR ${clause}`);
+    return sql`(${combined})`;
+  };
+
+  const validatePolicyOrWarn = Effect.fn("StepRetention.validatePolicyOrWarn")(function* (
+    rawPolicy: ActiveStepRetentionPolicy,
+    operation: string,
+  ) {
+    const validated = validateActiveStepRetentionPolicy(rawPolicy);
+    if (!validated.ok) {
+      yield* Effect.logWarning(`Invalid active step retention policy; skipping ${operation}`, {
+        reason: validated.reason,
+      });
+      return null;
+    }
+    return validated.policy;
+  });
+
   const deleteIdleSteps = Effect.fnUntraced(function* (
     now: DateTime.Utc,
     betweenPages: Effect.Effect<void>,
+    rawPolicy: ActiveStepRetentionPolicy = DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
   ) {
+    const policy = yield* validatePolicyOrWarn(rawPolicy, "idle thread step pruning");
+    if (policy === null) return 0;
+    const custodyProtected = buildCustodyProtectedThread(policy);
     const idleSince = (days: number) => DateTime.formatIso(DateTime.subtract(now, { days }));
     let deleted = 0;
     for (let cursor = 0; ;) {
@@ -292,7 +333,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                   OR json_type(thread.payload_json, '$.delegatedFrom') = 'object' END
               THEN ${idleSince(SUBAGENT_IDLE_DAYS)} ELSE ${idleSince(THREAD_IDLE_DAYS)}
             END
-            AND NOT ${protectedThread} AND NOT ${working} AS idle
+            AND NOT ${custodyProtected} AND NOT ${working} AS idle
         FROM orchestration_v2_projection_threads AS thread
         WHERE thread.rowid > ${cursor}
         ORDER BY thread.rowid LIMIT ${THREAD_PAGE_SIZE}
@@ -312,12 +353,13 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                   WHERE thread_id = ${thread.thread_id} AND type IN ${stepTypes} AND ${unread}
                   LIMIT ${STEP_BATCH_SIZE}
                 )
-                  -- The thread may have woken or been forked since it was read.
+                  -- The thread may have woken, been archived, pinned, deleted, or forked since read.
                   AND EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_threads AS thread
                     WHERE thread.thread_id = ${thread.thread_id}
+                      AND thread.deleted_at IS NULL
                       AND thread.updated_at = ${thread.updated_at}
-                      AND NOT ${protectedThread} AND NOT ${working}
+                      AND NOT ${custodyProtected} AND NOT ${working}
                   )
                 RETURNING turn_item_id AS id, node_id
               `;
@@ -356,29 +398,6 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       -- A command can start before a compaction and print its result after it.
       AND compaction.updated_at >= item.updated_at
   )`;
-
-  const buildActiveThreadProtected = (policy: ActiveStepRetentionPolicy) => {
-    // Cheap scalar checks run before the recursive shownThreads CTE, and every clause yields 0 or 1.
-    const clauses = [];
-    if (policy.protectArchivedThreads) {
-      clauses.push(sql`thread.archived_at IS NOT NULL`);
-    }
-    if (policy.protectedThreadIds.length > 0) {
-      clauses.push(sql`thread.thread_id IN ${sql.in(policy.protectedThreadIds)}`);
-    }
-    if (policy.protectedProjectIds.length > 0) {
-      clauses.push(sql`thread.project_id IN ${sql.in(policy.protectedProjectIds)}`);
-    }
-    if (policy.protectPinnedThreads) {
-      clauses.push(
-        sql`(CASE WHEN json_valid(thread.payload_json)
-          THEN json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL ELSE 1 END)`,
-      );
-    }
-    clauses.push(protectedThread);
-    const combined = clauses.reduce((acc, clause) => sql`${acc} OR ${clause}`);
-    return sql`(${combined})`;
-  };
 
   const deleteMatchingSteps = Effect.fnUntraced(function* (
     threadId: string,
@@ -448,16 +467,9 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
     betweenPages: Effect.Effect<void>,
     rawPolicy: ActiveStepRetentionPolicy = DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
   ) {
-    const validated = validateActiveStepRetentionPolicy(rawPolicy);
-    if (!validated.ok) {
-      yield* Effect.logWarning(
-        "Invalid active step retention policy; skipping active thread step pruning",
-        { reason: validated.reason },
-      );
-      return 0;
-    }
-    const policy = validated.policy;
-    const activeProtectedThread = buildActiveThreadProtected(policy);
+    const policy = yield* validatePolicyOrWarn(rawPolicy, "active thread step pruning");
+    if (policy === null) return 0;
+    const activeProtectedThread = buildCustodyProtectedThread(policy);
     const activeStepCutoff = DateTime.formatIso(
       DateTime.subtract(now, { days: policy.stepRetentionDays }),
     );
@@ -571,7 +583,11 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
   const expireCompactedOutput = Effect.fnUntraced(function* (
     now: DateTime.Utc,
     betweenPages: Effect.Effect<void>,
+    rawPolicy: ActiveStepRetentionPolicy = DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
   ) {
+    const policy = yield* validatePolicyOrWarn(rawPolicy, "compacted output expiration");
+    if (policy === null) return 0;
+    const custodyProtected = buildCustodyProtectedThread(policy);
     const cutoff = DateTime.formatIso(DateTime.subtract(now, { days: COMPACTED_OUTPUT_DAYS }));
     const oldOutputCompaction = oldCompaction(cutoff);
     const compactedPastCutoff = compactedPast(cutoff);
@@ -592,7 +608,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             WHERE compaction.thread_id = thread.thread_id AND ${oldOutputCompaction}
           ) AS before
         FROM orchestration_v2_projection_threads AS thread
-        WHERE thread.deleted_at IS NULL AND NOT ${protectedThread}
+        WHERE thread.deleted_at IS NULL AND NOT ${custodyProtected}
       ) WHERE before > after
     `.pipe(NodeSqliteClient.readOnly);
     let expired = 0;
@@ -624,28 +640,53 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             AND ${compactedPastCutoff}
           ORDER BY ordinal LIMIT ${OUTPUT_PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
-        const updates = rows.flatMap((row) => {
+        const pendingUpdates = rows.flatMap((row) => {
           const item = decodeItem(row.payload_json);
           if (item._tag === "None") return [];
           if (item.value.type !== "command_execution" && item.value.type !== "dynamic_tool")
             return [];
-          const payload = encodeItem(expireToolItemOutput(item.value));
           return [
-            sql`
-            UPDATE orchestration_v2_projection_turn_items AS item SET payload_json = ${payload}
-            WHERE item.rowid = ${row.row_id} AND item.thread_id = ${threadId}
-              AND item.payload_json = ${row.payload_json} AND ${compactedPastCutoff}
-              AND EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_threads AS thread
-                WHERE thread.thread_id = item.thread_id AND NOT ${protectedThread}
-              )
-          `,
+            {
+              rowId: row.row_id,
+              payloadJson: row.payload_json,
+              expiredPayload: encodeItem(expireToolItemOutput(item.value)),
+            },
           ];
         });
         const done = rows.length < OUTPUT_PAGE_SIZE;
         cursor = rows.at(-1)?.ordinal ?? cursor;
-        yield* sql.batch([...updates, mark(done ? before : cursor)]).pipe(sql.withTransaction);
-        expired += updates.length;
+        const pageExpired = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const allowed = yield* sql<{ readonly ok: number }>`
+              SELECT 1 AS ok FROM orchestration_v2_projection_threads AS thread
+              WHERE thread.thread_id = ${threadId}
+                AND thread.deleted_at IS NULL
+                AND NOT ${custodyProtected}
+            `;
+            if (allowed.length === 0) return -1;
+            let updatedCount = 0;
+            for (const update of pendingUpdates) {
+              const updatedRows = yield* sql<{ readonly updated: number }>`
+                UPDATE orchestration_v2_projection_turn_items AS item
+                SET payload_json = ${update.expiredPayload}
+                WHERE item.rowid = ${update.rowId} AND item.thread_id = ${threadId}
+                  AND item.payload_json = ${update.payloadJson} AND ${compactedPastCutoff}
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_threads AS thread
+                    WHERE thread.thread_id = item.thread_id
+                      AND thread.deleted_at IS NULL
+                      AND NOT ${custodyProtected}
+                  )
+                RETURNING 1 AS updated
+              `;
+              updatedCount += updatedRows.length;
+            }
+            yield* mark(done ? before : cursor);
+            return updatedCount;
+          }),
+        );
+        if (pageExpired < 0) break;
+        expired += pageExpired;
         yield* Effect.yieldNow;
         yield* betweenPages;
         if (done) break;

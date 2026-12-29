@@ -160,7 +160,7 @@ const make = Effect.gen(function* () {
   );
   if (!parsedPruneActiveThreadSteps.ok) {
     yield* Effect.logWarning(
-      "Invalid T3CODE_PRUNE_ACTIVE_THREAD_STEPS value; disabling active thread step pruning",
+      "Invalid T3CODE_PRUNE_ACTIVE_THREAD_STEPS value; disabling step pruning",
       { reason: parsedPruneActiveThreadSteps.reason },
     );
   }
@@ -314,33 +314,29 @@ const make = Effect.gen(function* () {
         const { deleteOldToolCalls } = yield* settings.getSettings;
         if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
           return NO_STEPS_PRUNED;
-        const resolvedActivePolicy = pruneActiveThreadSteps
-          ? yield* resolveActiveStepRetentionPolicy({
-              dbPath: config.dbPath,
-              envOverrides: activeRetentionEnv,
-              fs,
-              path,
-            })
-          : null;
-        if (resolvedActivePolicy !== null && !resolvedActivePolicy.ok) {
+        if (!parsedPruneActiveThreadSteps.ok) return NO_STEPS_PRUNED;
+        const resolvedPolicy = yield* resolveActiveStepRetentionPolicy({
+          dbPath: config.dbPath,
+          envOverrides: activeRetentionEnv,
+          fs,
+          path,
+        });
+        if (!resolvedPolicy.ok) {
           yield* Effect.logWarning(
-            "Active step retention policy is invalid; skipping active thread step pruning",
+            "Active step retention policy is invalid; skipping step pruning",
             {
-              reason: resolvedActivePolicy.reason,
-              policyPath: resolvedActivePolicy.policyPath,
+              reason: resolvedPolicy.reason,
+              policyPath: resolvedPolicy.policyPath,
             },
           );
+          return NO_STEPS_PRUNED;
         }
-        const includeActiveThreads = resolvedActivePolicy?.ok === true;
-        const activeThreadPolicy = resolvedActivePolicy?.ok
-          ? resolvedActivePolicy.policy
-          : undefined;
         // A pass can take hours at this pace, so turning the setting off ends it.
         return yield* maintenance
           .pruneSteps({
             betweenPages,
-            includeActiveThreads,
-            ...(activeThreadPolicy === undefined ? {} : { activeThreadPolicy }),
+            includeActiveThreads: pruneActiveThreadSteps,
+            activeThreadPolicy: resolvedPolicy.policy,
           })
           .pipe(
             Effect.raceFirst(
