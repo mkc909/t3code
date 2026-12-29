@@ -15,7 +15,22 @@ type FieldValue = number | bigint | Uint8Array;
 type Fields = Map<number, FieldValue[]>;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
-const statFile = NodeUtil.promisify(NodeFS.stat);
+const isMissingFsError = (cause: unknown): boolean => {
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause
+      ? (cause as { readonly code?: unknown }).code
+      : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+const statFile = (filePath: string) => NodeFS.promises.stat(filePath);
+async function statMissing(filePath: string): Promise<boolean> {
+  try {
+    await statFile(filePath);
+    return false;
+  } catch (cause: unknown) {
+    return isMissingFsError(cause);
+  }
+}
 const lstatFile = NodeUtil.promisify(NodeFS.lstat);
 const STAT_CONCURRENCY = 32;
 
@@ -1117,6 +1132,7 @@ interface DiscoveredDb {
 interface StattedDb extends DiscoveredDb {
   readonly fingerprint: string | null;
   readonly mtimeMs: number;
+  readonly missing: boolean;
 }
 
 async function statDatabases(discovered: readonly DiscoveredDb[]): Promise<readonly StattedDb[]> {
@@ -1137,9 +1153,15 @@ async function statDatabases(discovered: readonly DiscoveredDb[]): Promise<reado
           ...item,
           fingerprint: `${mainPart}/${walPart}`,
           mtimeMs: stat.mtimeMs,
+          missing: false,
         };
-      } catch {
-        results[index] = { ...item, fingerprint: null, mtimeMs: 0 };
+      } catch (cause: unknown) {
+        results[index] = {
+          ...item,
+          fingerprint: null,
+          mtimeMs: 0,
+          missing: isMissingFsError(cause),
+        };
       }
     }
   };
@@ -1372,6 +1394,12 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
   }
 
   const statted = yield* Effect.promise(() => statDatabases(discovered));
+  // Treat databases that vanished between readdir and stat identically to missing databases.
+  for (const item of statted) {
+    if (item.fingerprint === null && item.missing) {
+      visited.delete(item.canonical);
+    }
+  }
 
   const retained: Array<{
     root: string;
@@ -1380,42 +1408,46 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     coveredSinceMs: number;
   }> = [];
   let retainedChanged = false;
+  const retainMissingEntry = (canonical: string, entry: CachedDatabase) => {
+    if (cache === undefined) return;
+    // Like a deleted Claude or Codex transcript, a deleted database keeps counting
+    // until none of its usage is inside the retention window.
+    const root = roots.find((candidate) => isWithin(pathService, canonical, candidate));
+    if (
+      root !== undefined &&
+      entry.data?.candidates.some(({ record }) => record.timestampMs >= retentionCutoffMs)
+    ) {
+      const pruned = pruneAntigravityDatabaseData(entry.data, retentionCutoffMs);
+      let coveredSinceMs = entry.coveredSinceMs ?? 0;
+      if (pruned.pruned && pruned.data !== null) {
+        coveredSinceMs = Math.max(coveredSinceMs, retentionCutoffMs);
+        cache.databases.set(canonical, {
+          fingerprint: entry.fingerprint,
+          data: pruned.data,
+          ...(coveredSinceMs > 0 ? { coveredSinceMs } : {}),
+        });
+        markCacheUpdated(cache, canonical);
+        retainedChanged = true;
+      }
+      // Flush immediately once a source DB vanishes while its usage is still unpersisted.
+      if (cache.unpersistedKeys.has(canonical)) {
+        cache.dirty = true;
+        cache.flushUrgent = true;
+      }
+      const retainedData = pruned.data ?? entry.data;
+      if (retainedData !== null) {
+        retained.push({ root, canonical, data: retainedData, coveredSinceMs });
+      }
+      return;
+    }
+    cache.databases.delete(canonical);
+    markCacheDeleted(cache, canonical);
+    retainedChanged = true;
+  };
   if (cache !== undefined) {
     for (const [canonical, entry] of cache.databases) {
       if (visited.has(canonical)) continue;
-      // Like a deleted Claude or Codex transcript, a deleted database keeps counting
-      // until none of its usage is inside the retention window.
-      const root = roots.find((candidate) => isWithin(pathService, canonical, candidate));
-      if (
-        root !== undefined &&
-        entry.data?.candidates.some(({ record }) => record.timestampMs >= retentionCutoffMs)
-      ) {
-        const pruned = pruneAntigravityDatabaseData(entry.data, retentionCutoffMs);
-        let coveredSinceMs = entry.coveredSinceMs ?? 0;
-        if (pruned.pruned && pruned.data !== null) {
-          coveredSinceMs = Math.max(coveredSinceMs, retentionCutoffMs);
-          cache.databases.set(canonical, {
-            fingerprint: entry.fingerprint,
-            data: pruned.data,
-            ...(coveredSinceMs > 0 ? { coveredSinceMs } : {}),
-          });
-          markCacheUpdated(cache, canonical);
-          retainedChanged = true;
-        }
-        // Flush immediately once a source DB vanishes while its usage is still unpersisted.
-        if (cache.unpersistedKeys.has(canonical)) {
-          cache.dirty = true;
-          cache.flushUrgent = true;
-        }
-        const retainedData = pruned.data ?? entry.data;
-        if (retainedData !== null) {
-          retained.push({ root, canonical, data: retainedData, coveredSinceMs });
-        }
-        continue;
-      }
-      cache.databases.delete(canonical);
-      markCacheDeleted(cache, canonical);
-      retainedChanged = true;
+      retainMissingEntry(canonical, entry);
     }
   }
 
@@ -1432,15 +1464,43 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     canonical: string;
     data: NonNullable<AntigravityDatabaseData>;
   }> = [];
+  const vanishedAfterStat = new Set<string>();
 
   for (const item of statted) {
+    const cached = cache?.databases.get(item.canonical);
     if (item.fingerprint === null) {
+      if (item.missing) continue;
       errors.push(item.path);
       allCacheHit = false;
-      if (cache?.databases.delete(item.canonical)) markCacheDeleted(cache, item.canonical);
+      // Preserve cached entries across transient stat errors such as EACCES or EBUSY.
+      if (cached !== undefined) {
+        const cachedCoveredSinceMs = cached.coveredSinceMs ?? 0;
+        const pruned = pruneAntigravityDatabaseData(cached.data, retentionCutoffMs);
+        const coveredSinceMs = pruned.pruned
+          ? Math.max(cachedCoveredSinceMs, retentionCutoffMs)
+          : cachedCoveredSinceMs;
+        if (pruned.pruned && cache !== undefined) {
+          cache.databases.set(item.canonical, {
+            fingerprint: cached.fingerprint,
+            data: pruned.data,
+            ...(coveredSinceMs > 0 ? { coveredSinceMs } : {}),
+          });
+          markCacheUpdated(cache, item.canonical);
+        }
+        if (coveredSinceMs > liveCoveredSinceMs) {
+          liveCoveredSinceMs = coveredSinceMs;
+        }
+        if (pruned.data !== null) {
+          pending.push({
+            root: item.root,
+            path: item.path,
+            canonical: item.canonical,
+            data: pruned.data,
+          });
+        }
+      }
       continue;
     }
-    const cached = cache?.databases.get(item.canonical);
     const cachedCoveredSinceMs = cached?.coveredSinceMs ?? 0;
     let data: AntigravityDatabaseData;
     let coveredSinceMs: number;
@@ -1469,12 +1529,17 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         item.mtimeMs,
       ).pipe(
         Effect.map((value) => ({ ok: true as const, value })),
-        Effect.catch(() => {
-          errors.push(item.path);
-          return Effect.succeed({ ok: false as const });
-        }),
+        Effect.orElseSucceed(() => ({ ok: false as const })),
       );
       if (!read.ok) {
+        const missingAfterRead = yield* Effect.promise(() => statMissing(item.path));
+        if (missingAfterRead) {
+          vanishedAfterStat.add(item.canonical);
+          allCacheHit = false;
+          if (cached !== undefined) retainMissingEntry(item.canonical, cached);
+          continue;
+        }
+        errors.push(item.path);
         if (cache?.databases.delete(item.canonical)) markCacheDeleted(cache, item.canonical);
         continue;
       }
@@ -1521,7 +1586,7 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     signatureParts !== undefined
       ? `${errors.join("\0")}\u0001${signatureParts.join("\u0002")}\u0003${retainedSignature}`
       : `${errors.join("\0")}\u0001${statted
-          .filter((item) => item.fingerprint !== null)
+          .filter((item) => item.fingerprint !== null && !vanishedAfterStat.has(item.canonical))
           .map((item) => `${item.root}\0${item.canonical}\0${item.fingerprint}`)
           .join("\u0002")}\u0003${retainedSignature}`;
 

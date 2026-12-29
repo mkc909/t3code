@@ -1,4 +1,7 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Spies on node:fs promises.stat for deterministic race fixtures.
+import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { vi } from "vite-plus/test";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
@@ -2196,6 +2199,214 @@ describe("readAntigravityUsage", () => {
             .map((record) => record.dedupeKey);
           assert.deepStrictEqual(keys, ["antigravity:11:eph-1"]);
         }).pipe(Effect.provide(plainLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves retained usage and flushes immediately when a DB vanishes between readdir and stat",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const stateDir = yield* tempDir;
+        const dbA = path.join(dataDir, "ephemeral-stat-race.db");
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 10), ...protoNumber(3, 2), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        yield* seedDatabase(dbA, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(mkGen(1780000100, "eph-stat-race-1")),
+            ]);
+          }),
+        );
+        const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+        const persisted = yield* Deferred.make<void>();
+        const watchedFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            fs
+              .rename(from, to)
+              .pipe(
+                Effect.tap(() =>
+                  to === basePath ? Deferred.succeed(persisted, undefined) : Effect.void,
+                ),
+              ),
+        });
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: stateDir,
+              baseDir: stateDir,
+              stateDir,
+              providerStatusCacheDir: stateDir,
+              attachmentsDir: stateDir,
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+            compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+          }),
+        );
+        const watchedLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(Layer.merge(hostLayer, Layer.succeed(FileSystem.FileSystem, watchedFs))),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const plainLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(hostLayer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const instance = {
+          instanceId: ProviderInstanceId.make("ag-stat-race"),
+          config: undefined,
+          environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+          configured: true,
+        };
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const initial = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+          });
+          assert.isFalse(yield* fs.exists(basePath));
+
+          const realStat = NodeFS.promises.stat.bind(NodeFS.promises);
+          let unlinked = false;
+          const statSpy = vi
+            .spyOn(NodeFS.promises, "stat")
+            .mockImplementation((filePath, options) => {
+              if (!unlinked && String(filePath) === dbA) {
+                unlinked = true;
+                NodeFS.unlinkSync(dbA);
+              }
+              return realStat(filePath, options as never);
+            });
+          yield* TestClock.adjust(Duration.seconds(1));
+          const duringRace = yield* svc
+            .scan({
+              instances: [instance],
+              unreadInstanceIds: [],
+              windowStartMs: 0,
+              retentionCutoffMs: 0,
+            })
+            .pipe(Effect.ensuring(Effect.sync(() => statSpy.mockRestore())));
+
+          assert.isTrue(unlinked);
+          const raceKeys = duringRace
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey);
+          assert.deepStrictEqual(raceKeys, ["antigravity:11:eph-stat-race-1"]);
+          assert.deepStrictEqual(
+            duringRace.map((source) => source.status),
+            initial.map((source) => source.status),
+          );
+          assert.deepStrictEqual(
+            duringRace.flatMap((source) => (source.message === undefined ? [] : [source.message])),
+            [],
+          );
+          yield* Deferred.await(persisted);
+          assert.isTrue(yield* fs.exists(basePath));
+        }).pipe(Effect.provide(watchedLayer));
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const loaded = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            fromMemory: true,
+          });
+          const keys = loaded
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey);
+          assert.deepStrictEqual(keys, ["antigravity:11:eph-stat-race-1"]);
+        }).pipe(Effect.provide(plainLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves cached entries and unpersisted keys across transient non-ENOENT stat errors",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const dbPath = path.join(dataDir, "transient-stat.db");
+        const canonical = yield* fs
+          .realPath(dataDir)
+          .pipe(Effect.map((dir) => path.join(dir, "transient-stat.db")));
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 10), ...protoNumber(3, 2), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        yield* seedDatabase(dbPath, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(mkGen(1780000200, "transient-stat-1")),
+            ]);
+          }),
+        );
+        const cache = makeAntigravityUsageCache();
+        const first = yield* readAntigravityUsage([dataDir], 0, cache);
+        assert.deepStrictEqual(first.errors, []);
+        assert.isTrue(cache.databases.has(canonical));
+        assert.isTrue(cache.unpersistedKeys.has(canonical));
+
+        const realStat = NodeFS.promises.stat.bind(NodeFS.promises);
+        let failedOnce = false;
+        const statSpy = vi
+          .spyOn(NodeFS.promises, "stat")
+          .mockImplementation((filePath, options) => {
+            if (!failedOnce && String(filePath) === dbPath) {
+              failedOnce = true;
+              return Promise.reject(
+                Object.assign(new Error("permission denied"), { code: "EACCES" }),
+              );
+            }
+            return realStat(filePath, options as never);
+          });
+        const second = yield* readAntigravityUsage([dataDir], 0, cache).pipe(
+          Effect.ensuring(Effect.sync(() => statSpy.mockRestore())),
+        );
+        assert.isTrue(failedOnce);
+        assert.include(second.errors, dbPath);
+        assert.isTrue(cache.databases.has(canonical));
+        assert.isTrue(cache.unpersistedKeys.has(canonical));
+        assert.deepStrictEqual(
+          records(second).map((r) => r.dedupeKey),
+          ["antigravity:11:transient-stat-1"],
+        );
+
+        const third = yield* readAntigravityUsage([dataDir], 0, cache);
+        assert.deepStrictEqual(third.errors, []);
+        assert.isTrue(cache.databases.has(canonical));
+        assert.deepStrictEqual(
+          records(third).map((r) => r.dedupeKey),
+          ["antigravity:11:transient-stat-1"],
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
