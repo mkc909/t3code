@@ -563,6 +563,8 @@ export interface AntigravityUsageCache {
   baseEntryCount: number;
   readonly dirtyKeys: Set<string>;
   readonly deletedKeys: Set<string>;
+  readonly unpersistedKeys: Set<string>;
+  flushUrgent: boolean;
 }
 
 /** Fingerprint canonical DB/WAL paths by size, mtime and ctime; WAL holds new rows, and ctime catches restored mtimes. */
@@ -576,18 +578,22 @@ export const makeAntigravityUsageCache = (): AntigravityUsageCache => ({
   baseEntryCount: 0,
   dirtyKeys: new Set(),
   deletedKeys: new Set(),
+  unpersistedKeys: new Set(),
+  flushUrgent: false,
 });
 
 const markCacheUpdated = (cache: AntigravityUsageCache, canonical: string) => {
   cache.dirty = true;
   cache.deletedKeys.delete(canonical);
   cache.dirtyKeys.add(canonical);
+  cache.unpersistedKeys.add(canonical);
 };
 
 const markCacheDeleted = (cache: AntigravityUsageCache, canonical: string) => {
   cache.dirty = true;
   cache.dirtyKeys.delete(canonical);
   cache.deletedKeys.add(canonical);
+  cache.unpersistedKeys.delete(canonical);
 };
 
 function pruneAntigravityDatabaseData(
@@ -1395,6 +1401,11 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
           });
           markCacheUpdated(cache, canonical);
           retainedChanged = true;
+        }
+        // Flush immediately once a source DB vanishes while its usage is still unpersisted.
+        if (cache.unpersistedKeys.has(canonical)) {
+          cache.dirty = true;
+          cache.flushUrgent = true;
         }
         const retainedData = pruned.data ?? entry.data;
         if (retainedData !== null) {

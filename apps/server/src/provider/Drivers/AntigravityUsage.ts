@@ -13,6 +13,7 @@ import type {
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
@@ -41,7 +42,7 @@ import {
   type CachedDatabase,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 60_000;
+const DEFAULT_PERSIST_DEBOUNCE_MS = 60_000;
 const DELTA_MIN_COMPACTION_ENTRIES = 8;
 const DELTA_COMPACTION_RATIO = 0.25;
 const decodeCacheFile = Schema.decodeUnknownEffect(
@@ -74,6 +75,11 @@ const make = Effect.gen(function* () {
   const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
+  const persistDebounceMs = yield* Config.Finite("T3CODE_USAGE_CACHE_PERSIST_DEBOUNCE_MS").pipe(
+    Config.withDefault(DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.orElseSucceed(() => DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.map((ms) => Math.max(0, Math.floor(ms))),
+  );
 
   const ensureLoaded = yield* Effect.cached(
     Effect.gen(function* () {
@@ -111,6 +117,8 @@ const make = Effect.gen(function* () {
   const persistNow = Effect.gen(function* () {
     if (!cache.dirty) return;
     cache.dirty = false;
+    const wasUrgent = cache.flushUrgent;
+    cache.flushUrgent = false;
     const baseId = cache.baseId;
     const changedKeys = new Set(cache.dirtyKeys);
     const deletedKeys = new Set(cache.deletedKeys);
@@ -146,10 +154,21 @@ const make = Effect.gen(function* () {
       Effect.provideService(Path.Path, path),
       Effect.andThen(
         writeDelta
-          ? Effect.void
+          ? Effect.sync(() => {
+              for (const [key, entry] of deltaUpdated) {
+                if (cache.databases.get(key) === entry) {
+                  cache.unpersistedKeys.delete(key);
+                }
+              }
+            })
           : Effect.gen(function* () {
               cache.baseId = nextBaseId;
               cache.baseEntryCount = snapshotEntries!.size;
+              for (const [key, entry] of snapshotEntries!) {
+                if (cache.databases.get(key) === entry) {
+                  cache.unpersistedKeys.delete(key);
+                }
+              }
               for (const key of changedKeys) {
                 if (
                   snapshotEntries!.has(key) &&
@@ -169,6 +188,7 @@ const make = Effect.gen(function* () {
       Effect.catchCause(() =>
         Effect.sync(() => {
           cache.dirty = true;
+          if (wasUrgent) cache.flushUrgent = true;
         }),
       ),
     );
@@ -187,9 +207,18 @@ const make = Effect.gen(function* () {
     );
 
   const schedulePersist = Effect.suspend(() => {
-    if (!cache.dirty || debounceFiber !== undefined) return Effect.void;
+    if (!cache.dirty && !cache.flushUrgent) return Effect.void;
+    if (cache.flushUrgent || persistDebounceMs === 0) {
+      const waiting = debounceFiber;
+      debounceFiber = undefined;
+      return (waiting !== undefined ? Fiber.interrupt(waiting) : Effect.void).pipe(
+        Effect.andThen(trackPersist(persistNow)),
+        Effect.asVoid,
+      );
+    }
+    if (debounceFiber !== undefined) return Effect.void;
     return Effect.forkDetach(
-      Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(
+      Effect.sleep(Duration.millis(persistDebounceMs)).pipe(
         Effect.ensuring(
           Effect.sync(() => {
             debounceFiber = undefined;
@@ -393,7 +422,7 @@ const make = Effect.gen(function* () {
         );
         // Never mark a partial scan fresh; a transient DB lock must retry on the next read.
         cache.lastScannedAtMs = result.errors.length === 0 ? yield* Clock.currentTimeMillis : 0;
-        if (cache.dirty) yield* schedulePersist;
+        if (cache.dirty || cache.flushUrgent) yield* schedulePersist;
         return buildScanned(dirs, result, false);
       }),
     );

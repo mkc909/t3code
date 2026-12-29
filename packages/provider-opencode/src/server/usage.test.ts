@@ -6,6 +6,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -1104,6 +1105,85 @@ describe("openCodeUsageReader", () => {
         );
         assert.notInclude(persisted, "msg-p25-old");
         assert.include(persisted, "msg-p25-new");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+  it.effect(
+    "flushes OpenCode cache immediately when T3CODE_USAGE_CACHE_PERSIST_DEBOUNCE_MS is 0",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "opencode-zero-" });
+        const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "opencode-zero-state-",
+        });
+        const dbPath = path.join(dir, "opencode.db");
+        const ts = 1780100000000;
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+          );
+          db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+            "msg-zero",
+            "ses-zero",
+            ts,
+            ts,
+            JSON.stringify({
+              id: "msg-zero",
+              sessionID: "ses-zero",
+              role: "assistant",
+              modelID: "claude-sonnet-4",
+              providerID: "anthropic",
+              time: { created: ts },
+              tokens: { input: 50, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+            }),
+          );
+        } finally {
+          db.close();
+        }
+        const cachePath = path.join(stateDir, "usage-opencode-cache-v1.json");
+        const persisted = yield* Deferred.make<void>();
+        const watchedFs = FileSystem.make({
+          ...fileSystem,
+          rename: (from, to) =>
+            fileSystem
+              .rename(from, to)
+              .pipe(
+                Effect.tap(() =>
+                  to === cachePath ? Deferred.succeed(persisted, undefined) : Effect.void,
+                ),
+              ),
+        });
+        if (openCodeUsageReader.kind !== "scan") throw new Error("Expected a scan reader");
+        yield* openCodeUsageReader
+          .scan({
+            instances: [
+              {
+                instanceId: ProviderInstanceId.make("opencode"),
+                config: undefined,
+                environment: { OPENCODE_DATA_DIR: dir },
+                configured: true,
+              },
+            ],
+            settings: DEFAULT_SERVER_SETTINGS,
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            awaitRefresh: true,
+            stateDir,
+          })
+          .pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(HostProcess.HomeDirectory, dir),
+            Effect.provideService(FileSystem.FileSystem, watchedFs),
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_USAGE_CACHE_PERSIST_DEBOUNCE_MS: "0" } }),
+              ),
+            ),
+          );
+        yield* Deferred.await(persisted);
+        assert.include(yield* fileSystem.readFileString(cachePath), "msg-zero");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

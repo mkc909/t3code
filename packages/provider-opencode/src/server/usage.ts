@@ -10,6 +10,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -149,7 +150,7 @@ interface CachedRootScan {
 const OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
 const OPENCODE_CACHE_VERSION = 4 as const;
 const OPENCODE_DB_NAME_PATTERN = /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/;
-const PERSIST_DEBOUNCE_MS = 60_000;
+const DEFAULT_PERSIST_DEBOUNCE_MS = 60_000;
 
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
@@ -360,8 +361,12 @@ const schedulePersistForStateDir = Effect.fnUntraced(function* (stateDir: string
     };
     persistStateByDir.set(stateDir, state);
   }
+  const persistDebounceMs = yield* Config.Finite("T3CODE_USAGE_CACHE_PERSIST_DEBOUNCE_MS").pipe(
+    Config.withDefault(DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.orElseSucceed(() => DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.map((ms) => Math.max(0, Math.floor(ms))),
+  );
   state.dirty = true;
-  if (state.debounceFiber !== undefined) return;
   const cachePath = path.join(stateDir, OPENCODE_CACHE_FILE_NAME);
   const persistState = state;
   const write = Effect.gen(function* () {
@@ -386,8 +391,16 @@ const schedulePersistForStateDir = Effect.fnUntraced(function* (stateDir: string
     }),
   );
   persistState.write = trackWrite.pipe(Effect.flatMap(Fiber.await), Effect.asVoid);
+  if (persistDebounceMs === 0) {
+    const waiting = persistState.debounceFiber;
+    persistState.debounceFiber = undefined;
+    if (waiting !== undefined) yield* Fiber.interrupt(waiting);
+    yield* trackWrite;
+    return;
+  }
+  if (persistState.debounceFiber !== undefined) return;
   persistState.debounceFiber = yield* Effect.forkDetach(
-    Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(
+    Effect.sleep(Duration.millis(persistDebounceMs)).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           persistState.debounceFiber = undefined;
