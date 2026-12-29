@@ -1,3 +1,4 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous UUID generation for cache base snapshots.
 import * as NodeCrypto from "node:crypto";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
