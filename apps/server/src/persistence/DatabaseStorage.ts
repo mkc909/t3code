@@ -22,6 +22,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
+import {
+  parseOptionalBooleanEnv,
+  readActiveStepRetentionEnv,
+  resolveActiveStepRetentionPolicy,
+} from "../orchestration-v2/ActiveStepRetentionPolicy.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
@@ -144,10 +149,25 @@ const make = Effect.gen(function* () {
     Effect.map((wal) => Number(wal.size) > WAL_SIZE_LIMIT_BYTES),
     Effect.orElseSucceed(() => false),
   );
-  const pruneActiveThreadSteps = yield* Config.Boolean("T3CODE_PRUNE_ACTIVE_THREAD_STEPS").pipe(
-    Config.withDefault(false),
+  const rawPruneActiveThreadSteps = yield* Config.String("T3CODE_PRUNE_ACTIVE_THREAD_STEPS").pipe(
+    Config.option,
+    Effect.map(Option.getOrUndefined),
     Effect.orDie,
   );
+  const parsedPruneActiveThreadSteps = parseOptionalBooleanEnv(
+    "T3CODE_PRUNE_ACTIVE_THREAD_STEPS",
+    rawPruneActiveThreadSteps,
+  );
+  if (!parsedPruneActiveThreadSteps.ok) {
+    yield* Effect.logWarning(
+      "Invalid T3CODE_PRUNE_ACTIVE_THREAD_STEPS value; disabling step pruning",
+      { reason: parsedPruneActiveThreadSteps.reason },
+    );
+  }
+  const pruneActiveThreadSteps = parsedPruneActiveThreadSteps.ok
+    ? (parsedPruneActiveThreadSteps.value ?? false)
+    : false;
+  const activeRetentionEnv = yield* readActiveStepRetentionEnv;
   const checkpointWalPassive = Effect.scoped(
     Effect.gen(function* () {
       const writer = yield* sql.reserve;
@@ -294,9 +314,30 @@ const make = Effect.gen(function* () {
         const { deleteOldToolCalls } = yield* settings.getSettings;
         if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
           return NO_STEPS_PRUNED;
+        if (!parsedPruneActiveThreadSteps.ok) return NO_STEPS_PRUNED;
+        const resolvedPolicy = yield* resolveActiveStepRetentionPolicy({
+          dbPath: config.dbPath,
+          envOverrides: activeRetentionEnv,
+          fs,
+          path,
+        });
+        if (!resolvedPolicy.ok) {
+          yield* Effect.logWarning(
+            "Active step retention policy is invalid; skipping step pruning",
+            {
+              reason: resolvedPolicy.reason,
+              policyPath: resolvedPolicy.policyPath,
+            },
+          );
+          return NO_STEPS_PRUNED;
+        }
         // A pass can take hours at this pace, so turning the setting off ends it.
         return yield* maintenance
-          .pruneSteps({ betweenPages, includeActiveThreads: pruneActiveThreadSteps })
+          .pruneSteps({
+            betweenPages,
+            includeActiveThreads: pruneActiveThreadSteps,
+            activeThreadPolicy: resolvedPolicy.policy,
+          })
           .pipe(
             Effect.raceFirst(
               changes.pipe(

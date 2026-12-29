@@ -40,6 +40,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { DEFAULT_ACTIVE_STEP_RETENTION_POLICY } from "./ActiveStepRetentionPolicy.ts";
 import * as StepRetention from "./StepRetention.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
@@ -2488,5 +2489,639 @@ it.effect(
         ORDER BY node_id
       `).map((row) => row.node_id);
       assert.deepStrictEqual(survivingNodes, [lateChild, multiPageParent, raceParent]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "honors custom active-thread retention thresholds and fails closed on invalid policy",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const start = yield* DateTime.now;
+      const standingThreadId = ThreadId.make("thread:policy-custom-standing");
+      const compactedThreadId = ThreadId.make("thread:policy-custom-compacted");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent("event:pc:standing:thread", makeFixtureThread(standingThreadId, start)),
+        threadCreatedEvent(
+          "event:pc:compacted:thread",
+          makeFixtureThread(compactedThreadId, start),
+        ),
+      ];
+      for (const ordinal of [1, 2, 3, 4]) {
+        const runId = RunId.make(`run:pc:standing:${ordinal}`);
+        events.push(
+          runEvent(
+            `event:pc:standing:run:${ordinal}`,
+            "run.created",
+            makeRun(standingThreadId, runId, start, { ordinal, status: "completed" }),
+          ),
+          turnItemUpdatedEvent(
+            `event:pc:standing:item:${ordinal}`,
+            makeDynamicToolItem(
+              standingThreadId,
+              TurnItemId.make(`pc/standing/${ordinal}`),
+              start,
+              {
+                runId,
+                ordinal,
+              },
+            ),
+          ),
+        );
+      }
+      const compactedRunId = RunId.make("run:pc:compacted:1");
+      const {
+        toolName: _toolName,
+        input: _input,
+        output: _output,
+        type: _type,
+        ...compactionBase
+      } = makeDynamicToolItem(compactedThreadId, TurnItemId.make("pc/compacted/mark"), start, {
+        runId: compactedRunId,
+        ordinal: 2,
+      });
+      events.push(
+        runEvent(
+          "event:pc:compacted:run",
+          "run.created",
+          makeRun(compactedThreadId, compactedRunId, start, { ordinal: 1, status: "completed" }),
+        ),
+        turnItemUpdatedEvent(
+          "event:pc:compacted:item",
+          makeDynamicToolItem(compactedThreadId, TurnItemId.make("pc/compacted/step"), start, {
+            runId: compactedRunId,
+            ordinal: 1,
+          }),
+        ),
+        turnItemUpdatedEvent("event:pc:compacted:mark", {
+          ...compactionBase,
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as OrchestrationV2TurnItem),
+      );
+      yield* ingest(events);
+
+      // Invalid programmatic policy fails closed with zero deletions.
+      yield* TestClock.adjust("1 day");
+      const invalidNow = yield* DateTime.now;
+      assert.equal(
+        yield* StepRetention.makeStepRetention(sql).deleteActiveThreadSteps(
+          invalidNow,
+          Effect.void,
+          {
+            ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+            compactedStepDays: 2,
+          },
+        ),
+        0,
+      );
+
+      // Longer thresholds keep every step at 1 day.
+      const keepAll = yield* maintenance.pruneSteps({
+        includeActiveThreads: true,
+        activeThreadPolicy: {
+          ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+          retainedRuns: 3,
+          stepRetentionDays: 10,
+          compactedStepDays: 14,
+        },
+      });
+      assert.equal(keepAll.deletedStepCount, 0);
+
+      // Shorter standing thresholds (retainedRuns=2, stepRetentionDays=1) prune runs 1 and 2 only.
+      const standingPruned = yield* maintenance.pruneSteps({
+        includeActiveThreads: true,
+        activeThreadPolicy: {
+          ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+          retainedRuns: 2,
+          stepRetentionDays: 1,
+          compactedStepDays: 3,
+        },
+      });
+      assert.equal(standingPruned.deletedStepCount, 2);
+      assert.deepStrictEqual(yield* itemIds(standingThreadId), ["pc/standing/3", "pc/standing/4"]);
+      assert.include(yield* itemIds(compactedThreadId), "pc/compacted/step");
+
+      // At 3 days, compactedStepDays=14 still preserves, while compactedStepDays=3 prunes.
+      yield* TestClock.adjust("2 days");
+      assert.equal(
+        (yield* maintenance.pruneSteps({
+          includeActiveThreads: true,
+          activeThreadPolicy: {
+            ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+            retainedRuns: 5,
+            stepRetentionDays: 10,
+            compactedStepDays: 14,
+          },
+        })).deletedStepCount,
+        0,
+      );
+      assert.include(yield* itemIds(compactedThreadId), "pc/compacted/step");
+      const compactedPruned = yield* maintenance.pruneSteps({
+        includeActiveThreads: true,
+        activeThreadPolicy: {
+          ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+          retainedRuns: 5,
+          stepRetentionDays: 10,
+          compactedStepDays: 3,
+        },
+      });
+      assert.equal(compactedPruned.deletedStepCount, 1);
+      assert.notInclude(yield* itemIds(compactedThreadId), "pc/compacted/step");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "preserves archived, pinned, invalid-JSON, and custody-listed threads across active pruning",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const start = yield* DateTime.now;
+      const archivedId = ThreadId.make("thread:custody-archived");
+      const pinnedId = ThreadId.make("thread:custody-pinned");
+      const damagedId = ThreadId.make("thread:custody-damaged-json");
+      const protectedThreadId = ThreadId.make("thread:custody-explicit-thread");
+      const protectedProjectThreadId = ThreadId.make("thread:custody-explicit-project");
+      const protectedProjectId = ProjectId.make("project:custody-protected");
+      const normalId = ThreadId.make("thread:custody-normal");
+
+      const threadConfigs: ReadonlyArray<readonly [ThreadId, Partial<OrchestrationV2AppThread>]> = [
+        [archivedId, { archivedAt: start }],
+        [pinnedId, { pinnedAt: start }],
+        [damagedId, {}],
+        [protectedThreadId, {}],
+        [protectedProjectThreadId, { projectId: protectedProjectId }],
+        [normalId, { projectId: ProjectId.make("project:custody-normal") }],
+      ];
+      const events: Array<OrchestrationV2DomainEvent> = [];
+      for (const [threadId, overrides] of threadConfigs) {
+        events.push(
+          threadCreatedEvent(
+            `event:custody:${threadId}:thread`,
+            makeFixtureThread(threadId, start, overrides),
+          ),
+        );
+        for (const ordinal of [1, 2]) {
+          const runId = RunId.make(`run:custody:${threadId}:${ordinal}`);
+          events.push(
+            runEvent(
+              `event:custody:${threadId}:run:${ordinal}`,
+              "run.created",
+              makeRun(threadId, runId, start, { ordinal, status: "completed" }),
+            ),
+            turnItemUpdatedEvent(
+              `event:custody:${threadId}:item:${ordinal}`,
+              makeDynamicToolItem(
+                threadId,
+                TurnItemId.make(`custody/${threadId}/${ordinal}`),
+                start,
+                {
+                  runId,
+                  ordinal,
+                },
+              ),
+            ),
+          );
+        }
+        const compactionRunId = RunId.make(`run:custody:${threadId}:compaction`);
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...compactionBase
+        } = makeDynamicToolItem(
+          threadId,
+          TurnItemId.make(`custody/${threadId}/compaction`),
+          start,
+          { runId: compactionRunId, ordinal: 3 },
+        );
+        events.push(
+          runEvent(
+            `event:custody:${threadId}:run:compaction`,
+            "run.created",
+            makeRun(threadId, compactionRunId, start, { ordinal: 3, status: "completed" }),
+          ),
+          turnItemUpdatedEvent(`event:custody:${threadId}:compaction`, {
+            ...compactionBase,
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+        );
+      }
+      yield* ingest(events);
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = '{not valid json'
+        WHERE thread_id = ${damagedId}
+      `;
+      yield* TestClock.adjust("8 days");
+
+      const policy = {
+        ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+        retainedRuns: 1,
+        stepRetentionDays: 1,
+        compactedStepDays: 3,
+        protectedThreadIds: [protectedThreadId],
+        protectedProjectIds: [protectedProjectId],
+      };
+      const first = yield* maintenance.pruneSteps({
+        includeActiveThreads: true,
+        activeThreadPolicy: policy,
+      });
+      assert.equal(first.deletedStepCount, 2);
+      assert.notInclude(yield* itemIds(normalId), `custody/${normalId}/1`);
+      assert.notInclude(yield* itemIds(normalId), `custody/${normalId}/2`);
+      for (const preserved of [
+        archivedId,
+        pinnedId,
+        damagedId,
+        protectedThreadId,
+        protectedProjectThreadId,
+      ]) {
+        const ids = yield* itemIds(preserved).pipe(Effect.orElseSucceed(() => null));
+        if (ids !== null) {
+          assert.include(ids, `custody/${preserved}/1`);
+          assert.include(ids, `custody/${preserved}/2`);
+        } else {
+          const rows = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${preserved}
+              AND turn_item_id IN (${`custody/${preserved}/1`}, ${`custody/${preserved}/2`})
+          `;
+          assert.equal(rows[0]?.count, 2);
+        }
+      }
+
+      // Disabling archived and pinned protection explicitly allows pruning those threads.
+      const second = yield* maintenance.pruneSteps({
+        includeActiveThreads: true,
+        activeThreadPolicy: {
+          ...policy,
+          protectArchivedThreads: false,
+          protectPinnedThreads: false,
+        },
+      });
+      assert.equal(second.deletedStepCount, 4);
+      assert.notInclude(yield* itemIds(archivedId), `custody/${archivedId}/1`);
+      assert.notInclude(yield* itemIds(pinnedId), `custody/${pinnedId}/1`);
+      assert.include(yield* itemIds(protectedThreadId), `custody/${protectedThreadId}/1`);
+      assert.include(
+        yield* itemIds(protectedProjectThreadId),
+        `custody/${protectedProjectThreadId}/1`,
+      );
+      const damagedAfter = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${damagedId}
+          AND turn_item_id IN (${`custody/${damagedId}/1`}, ${`custody/${damagedId}/2`})
+      `;
+      assert.equal(damagedAfter[0]?.count, 2);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["archive", "pin"] as const)(
+  "re-checks concurrent %s inside write transaction during active-thread pruning",
+  (mutation) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const start = yield* DateTime.now;
+      const threadId = ThreadId.make(`thread:race-${mutation}`);
+      const runId = RunId.make(`run:race-${mutation}:1`);
+      const candidateId = TurnItemId.make(`race/${mutation}/1`);
+      const {
+        toolName: _toolName,
+        input: _input,
+        output: _output,
+        type: _type,
+        ...compactionBase
+      } = makeDynamicToolItem(threadId, TurnItemId.make(`race/${mutation}/compaction`), start, {
+        runId,
+        ordinal: 2,
+      });
+      yield* ingest([
+        threadCreatedEvent(`event:race:${mutation}:thread`, makeFixtureThread(threadId, start)),
+        runEvent(
+          `event:race:${mutation}:run`,
+          "run.created",
+          makeRun(threadId, runId, start, { ordinal: 1, status: "completed" }),
+        ),
+        turnItemUpdatedEvent(
+          `event:race:${mutation}:item`,
+          makeDynamicToolItem(threadId, candidateId, start, { runId, ordinal: 1 }),
+        ),
+        turnItemUpdatedEvent(`event:race:${mutation}:compaction`, {
+          ...compactionBase,
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as OrchestrationV2TurnItem),
+      ]);
+      yield* TestClock.adjust("8 days");
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+
+      let pageCalls = 0;
+      const betweenPages = Effect.gen(function* () {
+        pageCalls += 1;
+        if (pageCalls !== 2) return;
+        if (mutation === "archive") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET archived_at = ${nowIso}
+            WHERE thread_id = ${threadId}
+          `;
+        } else {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = json_set(payload_json, '$.pinnedAt', ${nowIso})
+            WHERE thread_id = ${threadId}
+          `;
+        }
+      }).pipe(Effect.orDie);
+
+      const deleted = yield* StepRetention.makeStepRetention(sql).deleteActiveThreadSteps(
+        now,
+        betweenPages,
+        DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+      );
+      assert.isAtLeast(pageCalls, 2);
+      assert.equal(deleted, 0);
+      assert.include(yield* itemIds(threadId), candidateId);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "applies custody protections across idle pruning and compacted output expiration and skips all pruning on invalid policy",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const start = yield* DateTime.now;
+      const archivedId = ThreadId.make("thread:idle-custody-archived");
+      const pinnedId = ThreadId.make("thread:idle-custody-pinned");
+      const damagedId = ThreadId.make("thread:idle-custody-damaged");
+      const protectedThreadId = ThreadId.make("thread:idle-custody-thread");
+      const protectedProjectThreadId = ThreadId.make("thread:idle-custody-project");
+      const protectedProjectId = ProjectId.make("project:idle-custody-protected");
+      const normalId = ThreadId.make("thread:idle-custody-normal");
+      const bigOutput = "z".repeat(8 * 1024);
+
+      const threadConfigs: ReadonlyArray<readonly [ThreadId, Partial<OrchestrationV2AppThread>]> = [
+        [archivedId, { archivedAt: start }],
+        [pinnedId, { pinnedAt: start }],
+        [damagedId, {}],
+        [protectedThreadId, {}],
+        [protectedProjectThreadId, { projectId: protectedProjectId }],
+        [normalId, { projectId: ProjectId.make("project:idle-custody-normal") }],
+      ];
+      const events: Array<OrchestrationV2DomainEvent> = [];
+      for (const [threadId, overrides] of threadConfigs) {
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...compactionBase
+        } = makeDynamicToolItem(threadId, TurnItemId.make(`idle-custody/${threadId}/c`), start, {
+          ordinal: 2,
+        });
+        events.push(
+          threadCreatedEvent(
+            `event:idle-custody:${threadId}:thread`,
+            makeFixtureThread(threadId, start, overrides),
+          ),
+          turnItemUpdatedEvent(
+            `event:idle-custody:${threadId}:tool`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`idle-custody/${threadId}/tool`), start, {
+              ordinal: 1,
+              output: bigOutput,
+            }),
+          ),
+          turnItemUpdatedEvent(`event:idle-custody:${threadId}:compaction`, {
+            ...compactionBase,
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+        );
+      }
+      yield* ingest(events);
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = '{broken'
+        WHERE thread_id = ${damagedId}
+      `;
+      yield* TestClock.adjust("31 days");
+
+      const policy = {
+        ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+        protectedThreadIds: [protectedThreadId],
+        protectedProjectIds: [protectedProjectId],
+      };
+
+      // Invalid policy passed to pruneSteps skips idle, active, output expiration, and node deletion.
+      const skipped = yield* maintenance.pruneSteps({
+        includeActiveThreads: false,
+        activeThreadPolicy: { ...policy, compactedStepDays: 2 },
+      });
+      assert.deepStrictEqual(skipped, {
+        deletedStepCount: 0,
+        expiredOutputCount: 0,
+        deletedNodeCount: 0,
+      });
+
+      const result = yield* maintenance.pruneSteps({
+        includeActiveThreads: false,
+        activeThreadPolicy: policy,
+      });
+      assert.equal(result.deletedStepCount, 1);
+      assert.equal(result.expiredOutputCount, 0);
+      assert.notInclude(yield* itemIds(normalId), `idle-custody/${normalId}/tool`);
+
+      for (const preserved of [
+        archivedId,
+        pinnedId,
+        damagedId,
+        protectedThreadId,
+        protectedProjectThreadId,
+      ]) {
+        const rows = yield* sql<{ readonly count: number; readonly bytes: number }>`
+          SELECT COUNT(*) AS count, COALESCE(MAX(octet_length(payload_json)), 0) AS bytes
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${preserved}
+            AND turn_item_id = ${`idle-custody/${preserved}/tool`}
+        `;
+        assert.equal(rows[0]?.count, 1);
+        assert.isAbove(rows[0]?.bytes ?? 0, 8 * 1024);
+        const marks = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM orchestration_v2_projection_metadata
+          WHERE projection_name = ${StepRetention.expiredOutputMark(preserved)}
+        `;
+        assert.equal(marks[0]?.count, 0);
+      }
+
+      // Now verify compacted output expiration obeys custody lists on a non-deleted failed step.
+      const expireProtectedId = ThreadId.make("thread:expire-custody-protected");
+      const expireNormalId = ThreadId.make("thread:expire-custody-normal");
+      const expireStart = yield* DateTime.now;
+      const expireEvents: Array<OrchestrationV2DomainEvent> = [];
+      for (const threadId of [expireProtectedId, expireNormalId]) {
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...compactionBase
+        } = makeDynamicToolItem(threadId, TurnItemId.make(`exp/${threadId}/c`), expireStart, {
+          ordinal: 2,
+        });
+        expireEvents.push(
+          threadCreatedEvent(
+            `event:exp:${threadId}:thread`,
+            makeFixtureThread(threadId, expireStart),
+          ),
+          turnItemUpdatedEvent(
+            `event:exp:${threadId}:tool`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`exp/${threadId}/tool`), expireStart, {
+              ordinal: 1,
+              output: bigOutput,
+            }),
+          ),
+          turnItemUpdatedEvent(`event:exp:${threadId}:compaction`, {
+            ...compactionBase,
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+        );
+      }
+      yield* ingest(expireEvents);
+      yield* TestClock.adjust("3 days");
+
+      const expired = yield* maintenance.pruneSteps({
+        includeActiveThreads: false,
+        activeThreadPolicy: {
+          ...DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+          protectedThreadIds: [expireProtectedId],
+        },
+      });
+      assert.equal(expired.expiredOutputCount, 1);
+      const protectedRows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${`exp/${expireProtectedId}/tool`}
+      `;
+      assert.isAbove(protectedRows[0]?.bytes ?? 0, 8 * 1024);
+      const protectedMarks = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${StepRetention.expiredOutputMark(expireProtectedId)}
+      `;
+      assert.equal(protectedMarks[0]?.count, 0);
+      const normalMarks = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${StepRetention.expiredOutputMark(expireNormalId)}
+      `;
+      assert.equal(normalMarks[0]?.count, 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["archive", "pin"] as const)(
+  "re-checks concurrent %s inside idle deletion and compacted output expiration write transactions",
+  (mutation) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const start = yield* DateTime.now;
+      const idleThreadId = ThreadId.make(`thread:idle-race-${mutation}`);
+      const expireThreadId = ThreadId.make(`thread:expire-race-${mutation}`);
+      const bigOutput = "q".repeat(8 * 1024);
+      const {
+        toolName: _toolName,
+        input: _input,
+        output: _output,
+        type: _type,
+        ...compactionBase
+      } = makeDynamicToolItem(expireThreadId, TurnItemId.make(`exprace/${mutation}/c`), start, {
+        ordinal: 2,
+      });
+      yield* ingest([
+        threadCreatedEvent(
+          `event:idlerace:${mutation}:thread`,
+          makeFixtureThread(idleThreadId, start),
+        ),
+        turnItemUpdatedEvent(
+          `event:idlerace:${mutation}:item`,
+          makeDynamicToolItem(idleThreadId, TurnItemId.make(`idlerace/${mutation}/1`), start, {
+            ordinal: 1,
+          }),
+        ),
+      ]);
+      yield* TestClock.adjust("31 days");
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+
+      const mutate = (threadId: ThreadId) =>
+        mutation === "archive"
+          ? sql`
+              UPDATE orchestration_v2_projection_threads
+              SET archived_at = ${nowIso}
+              WHERE thread_id = ${threadId}
+            `
+          : sql`
+              UPDATE orchestration_v2_projection_threads
+              SET payload_json = json_set(payload_json, '$.pinnedAt', ${nowIso})
+              WHERE thread_id = ${threadId}
+            `;
+
+      let idlePages = 0;
+      const deleted = yield* StepRetention.makeStepRetention(sql).deleteIdleSteps(
+        now,
+        Effect.gen(function* () {
+          idlePages += 1;
+          if (idlePages === 1) yield* mutate(idleThreadId);
+        }).pipe(Effect.orDie),
+        DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+      );
+      assert.equal(deleted, 0);
+      assert.include(yield* itemIds(idleThreadId), `idlerace/${mutation}/1`);
+
+      yield* ingest([
+        threadCreatedEvent(
+          `event:exprace:${mutation}:thread`,
+          makeFixtureThread(expireThreadId, start),
+        ),
+        turnItemUpdatedEvent(
+          `event:exprace:${mutation}:item`,
+          makeDynamicToolItem(expireThreadId, TurnItemId.make(`exprace/${mutation}/1`), start, {
+            ordinal: 1,
+            output: bigOutput,
+          }),
+        ),
+        turnItemUpdatedEvent(`event:exprace:${mutation}:compaction`, {
+          ...compactionBase,
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as OrchestrationV2TurnItem),
+      ]);
+
+      let expirePages = 0;
+      const expired = yield* StepRetention.makeStepRetention(sql).expireCompactedOutput(
+        now,
+        Effect.gen(function* () {
+          expirePages += 1;
+          if (expirePages === 1) yield* mutate(expireThreadId);
+        }).pipe(Effect.orDie),
+        DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+      );
+      assert.equal(expired, 0);
+      const rows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${`exprace/${mutation}/1`}
+      `;
+      assert.isAbove(rows[0]?.bytes ?? 0, 8 * 1024);
+      const marks = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${StepRetention.expiredOutputMark(expireThreadId)}
+      `;
+      assert.equal(marks[0]?.count, 0);
     }).pipe(Effect.provide(layerTest)),
 );

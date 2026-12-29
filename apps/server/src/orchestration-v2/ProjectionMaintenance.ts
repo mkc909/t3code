@@ -14,6 +14,11 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import {
+  DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+  validateActiveStepRetentionPolicy,
+  type ActiveStepRetentionPolicy,
+} from "./ActiveStepRetentionPolicy.ts";
 import { expiredOutputMark, makeStepRetention, shownThreads } from "./StepRetention.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
@@ -55,6 +60,7 @@ export interface ProjectionMaintenanceV2Shape {
   readonly pruneSteps: (options?: {
     readonly betweenPages?: Effect.Effect<void>;
     readonly includeActiveThreads?: boolean;
+    readonly activeThreadPolicy?: ActiveStepRetentionPolicy;
   }) => Effect.Effect<
     {
       readonly deletedStepCount: number;
@@ -924,18 +930,28 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       function* ({
         betweenPages = Effect.void,
         includeActiveThreads = false,
+        activeThreadPolicy = DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
       }: {
         readonly betweenPages?: Effect.Effect<void>;
         readonly includeActiveThreads?: boolean;
+        readonly activeThreadPolicy?: ActiveStepRetentionPolicy;
       } = {}) {
+        const validated = validateActiveStepRetentionPolicy(activeThreadPolicy);
+        if (!validated.ok) {
+          yield* Effect.logWarning("Invalid active step retention policy; skipping step pruning", {
+            reason: validated.reason,
+          });
+          return { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
+        }
+        const policy = validated.policy;
         const now = yield* DateTime.now;
-        const deletedIdleStepCount = yield* steps.deleteIdleSteps(now, betweenPages);
+        const deletedIdleStepCount = yield* steps.deleteIdleSteps(now, betweenPages, policy);
         const deletedActiveStepCount = includeActiveThreads
-          ? yield* steps.deleteActiveThreadSteps(now, betweenPages)
+          ? yield* steps.deleteActiveThreadSteps(now, betweenPages, policy)
           : 0;
         return {
           deletedStepCount: deletedIdleStepCount + deletedActiveStepCount,
-          expiredOutputCount: yield* steps.expireCompactedOutput(now, betweenPages),
+          expiredOutputCount: yield* steps.expireCompactedOutput(now, betweenPages, policy),
           deletedNodeCount: yield* steps.deleteStepNodes(betweenPages),
         };
       },

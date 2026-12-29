@@ -19,6 +19,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { DATABASE_COMPACTION_RECOMMENDED_BYTES } from "@t3tools/contracts/settings";
 
 import * as ServerConfig from "../config.ts";
+import {
+  ACTIVE_STEP_RETENTION_POLICY_FILENAME,
+  DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+  type ActiveStepRetentionPolicy,
+} from "../orchestration-v2/ActiveStepRetentionPolicy.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
@@ -638,11 +643,50 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+const makeFakePageSqlLayer = () => {
+  const fakePageCount = Math.ceil(DATABASE_COMPACTION_RECOMMENDED_BYTES / 4096) + 1;
+  const baseSqlLayer = Layer.provide(Sqlite.layerMemory, testConfig);
+  return Layer.effect(
+    SqlClient.SqlClient,
+    Effect.map(
+      SqlClient.SqlClient,
+      (sql) =>
+        new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            const strings = argArray[0];
+            const text = Array.isArray(strings) ? strings.join("").trim() : "";
+            if (text === "PRAGMA page_count") {
+              return Effect.succeed([{ page_count: fakePageCount }]);
+            }
+            if (text === "PRAGMA freelist_count") {
+              return Effect.succeed([{ freelist_count: 0 }]);
+            }
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        }),
+    ),
+  ).pipe(Layer.provideMerge(baseSqlLayer));
+};
+
 it.effect.each([false, true] as const)(
   "forwards includeActiveThreads=%s from T3CODE_PRUNE_ACTIVE_THREAD_STEPS during compaction",
   (enabled) =>
     Effect.gen(function* () {
-      const captured = yield* Deferred.make<boolean | undefined>();
+      const captured = yield* Deferred.make<{
+        readonly includeActiveThreads: boolean | undefined;
+        readonly activeThreadPolicy: ActiveStepRetentionPolicy | undefined;
+      }>();
+      let policyStatCalls = 0;
+      const fs = yield* FileSystem.FileSystem;
+      const spyFs = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) => {
+          if (target.endsWith(ACTIVE_STEP_RETENTION_POLICY_FILENAME)) {
+            policyStatCalls += 1;
+          }
+          return fs.stat(target);
+        },
+      });
       const maintenanceLayer = Layer.succeed(
         ProjectionMaintenance.ProjectionMaintenanceV2,
         ProjectionMaintenance.ProjectionMaintenanceV2.of({
@@ -655,48 +699,298 @@ it.effect.each([false, true] as const)(
             }),
           purgeDeletedThread: () => Effect.succeed(0),
           pruneSteps: (options) =>
-            Deferred.succeed(captured, options?.includeActiveThreads).pipe(
-              Effect.as({ deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 }),
-            ),
+            Deferred.succeed(captured, {
+              includeActiveThreads: options?.includeActiveThreads,
+              activeThreadPolicy: options?.activeThreadPolicy,
+            }).pipe(Effect.as({ deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 })),
         }),
       );
-      const fakePageCount = Math.ceil(DATABASE_COMPACTION_RECOMMENDED_BYTES / 4096) + 1;
-      const baseSqlLayer = Layer.provide(Sqlite.layerMemory, testConfig);
-      const wrappedSqlLayer = Layer.effect(
-        SqlClient.SqlClient,
-        Effect.map(
-          SqlClient.SqlClient,
-          (sql) =>
-            new Proxy(sql, {
-              apply(target, thisArg, argArray) {
-                const strings = argArray[0];
-                const text = Array.isArray(strings) ? strings.join("").trim() : "";
-                if (text === "PRAGMA page_count") {
-                  return Effect.succeed([{ page_count: fakePageCount }]);
-                }
-                if (text === "PRAGMA freelist_count") {
-                  return Effect.succeed([{ freelist_count: 0 }]);
-                }
-                return Reflect.apply(target, thisArg, argArray);
-              },
-            }),
-        ),
-      ).pipe(Layer.provideMerge(baseSqlLayer));
       const env = enabled ? { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "true" } : {};
       yield* Effect.gen(function* () {
         yield* DatabaseStorage.DatabaseStorage;
         yield* TestClock.adjust("2 minutes");
-        assert.equal(yield* Deferred.await(captured), enabled);
+        const received = yield* Deferred.await(captured);
+        assert.equal(received.includeActiveThreads, enabled);
+        assert.deepEqual(received.activeThreadPolicy, DEFAULT_ACTIVE_STEP_RETENTION_POLICY);
+        assert.isAbove(policyStatCalls, 0);
       }).pipe(
         Effect.provide(
           DatabaseStorage.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, spyFs)),
             Layer.provide(maintenanceLayer),
             Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: true })),
-            Layer.provideMerge(wrappedSqlLayer),
+            Layer.provideMerge(makeFakePageSqlLayer()),
             Layer.provideMerge(testConfig),
             Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
           ),
         ),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reloads versioned retention policy live and keeps deleteOldToolCalls opt-in", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "db-storage-policy-" });
+    const policyPath = path.join(dir, "policy.json");
+    yield* fs.writeFileString(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        retainedRuns: 30,
+        stepRetentionDays: 3,
+        compactedStepDays: 9,
+        protectedThreadIds: ["thread:file-1"],
+      }),
+    );
+
+    let pass = 0;
+    const seen: Array<{
+      readonly includeActiveThreads: boolean | undefined;
+      readonly activeThreadPolicy: ActiveStepRetentionPolicy | undefined;
+    }> = [];
+    const pass1Done = yield* Deferred.make<void>();
+    const pass2Done = yield* Deferred.make<void>();
+    const maintenanceLayer = Layer.succeed(
+      ProjectionMaintenance.ProjectionMaintenanceV2,
+      ProjectionMaintenance.ProjectionMaintenanceV2.of({
+        pruneEventStore: () =>
+          Effect.succeed({
+            deletedEventCount: 0,
+            deletedReceiptCount: 0,
+            purgedRowCount: 0,
+            reclaimableBytes: 0,
+          }),
+        purgeDeletedThread: () => Effect.succeed(0),
+        pruneSteps: (options) =>
+          Effect.gen(function* () {
+            pass += 1;
+            seen.push({
+              includeActiveThreads: options?.includeActiveThreads,
+              activeThreadPolicy: options?.activeThreadPolicy,
+            });
+            if (pass === 1) yield* Deferred.succeed(pass1Done, undefined);
+            if (pass === 2) yield* Deferred.succeed(pass2Done, undefined);
+            return { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
+          }),
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      yield* DatabaseStorage.DatabaseStorage;
+      yield* TestClock.adjust("2 minutes");
+      yield* Deferred.await(pass1Done);
+      assert.equal(seen[0]?.includeActiveThreads, true);
+      assert.deepEqual(seen[0]?.activeThreadPolicy, {
+        schemaVersion: 1,
+        retainedRuns: 30,
+        stepRetentionDays: 3,
+        compactedStepDays: 9,
+        protectArchivedThreads: true,
+        protectPinnedThreads: true,
+        protectedThreadIds: ["thread:file-1", "thread:env-1"],
+        protectedProjectIds: [],
+      });
+
+      yield* fs.writeFileString(
+        policyPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          retainedRuns: 12,
+          stepRetentionDays: 4,
+          compactedStepDays: 11,
+          protectedThreadIds: ["thread:file-2"],
+          protectedProjectIds: ["project:custody"],
+        }),
+      );
+      yield* TestClock.adjust("6 hours");
+      yield* Deferred.await(pass2Done);
+      assert.equal(seen[1]?.includeActiveThreads, true);
+      assert.deepEqual(seen[1]?.activeThreadPolicy, {
+        schemaVersion: 1,
+        retainedRuns: 12,
+        stepRetentionDays: 4,
+        compactedStepDays: 11,
+        protectArchivedThreads: true,
+        protectPinnedThreads: true,
+        protectedThreadIds: ["thread:file-2", "thread:env-1"],
+        protectedProjectIds: ["project:custody"],
+      });
+    }).pipe(
+      Effect.provide(
+        DatabaseStorage.layer.pipe(
+          Layer.provide(maintenanceLayer),
+          Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: true })),
+          Layer.provideMerge(makeFakePageSqlLayer()),
+          Layer.provideMerge(testConfig),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "true",
+                  T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath,
+                  T3CODE_ACTIVE_STEP_PROTECTED_THREAD_IDS: "thread:env-1",
+                },
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    let pruneCallsWhenOff = 0;
+    let statCallsWhenOff = 0;
+    const offFs = FileSystem.FileSystem.of({
+      ...fs,
+      stat: (target) => {
+        if (target.endsWith(ACTIVE_STEP_RETENTION_POLICY_FILENAME)) {
+          statCallsWhenOff += 1;
+        }
+        return fs.stat(target);
+      },
+    });
+    const offPassDone = yield* Deferred.make<void>();
+    const offMaintenance = Layer.succeed(
+      ProjectionMaintenance.ProjectionMaintenanceV2,
+      ProjectionMaintenance.ProjectionMaintenanceV2.of({
+        pruneEventStore: () =>
+          Deferred.succeed(offPassDone, undefined).pipe(
+            Effect.as({
+              deletedEventCount: 0,
+              deletedReceiptCount: 0,
+              purgedRowCount: 0,
+              reclaimableBytes: 0,
+            }),
+          ),
+        purgeDeletedThread: () => Effect.succeed(0),
+        pruneSteps: () =>
+          Effect.sync(() => {
+            pruneCallsWhenOff += 1;
+            return { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      yield* DatabaseStorage.DatabaseStorage;
+      yield* TestClock.adjust("2 minutes");
+      yield* Deferred.await(offPassDone);
+      assert.equal(pruneCallsWhenOff, 0);
+      assert.equal(statCallsWhenOff, 0);
+    }).pipe(
+      Effect.provide(
+        DatabaseStorage.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, offFs)),
+          Layer.provide(offMaintenance),
+          Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: false })),
+          Layer.provideMerge(makeFakePageSqlLayer()),
+          Layer.provideMerge(testConfig),
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "true" } }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  "missing-file",
+  "bad-version",
+  "unknown-key",
+  "bad-env-compacted",
+  "bad-opt-in",
+  "corrupt-default-with-active-off",
+] as const)("fails closed without crashing on invalid active retention config (%s)", (kind) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "db-storage-fail-closed-" });
+    const policyPath = path.join(dir, "policy.json");
+    const warnings: Array<string> = [];
+    const logger = Logger.make((options) => {
+      if (options.logLevel === "Warn") {
+        warnings.push(String(options.message));
+      }
+    });
+    let env: Record<string, string> = { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "true" };
+    if (kind === "missing-file") {
+      env = {
+        ...env,
+        T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: path.join(dir, "absent.json"),
+      };
+    } else if (kind === "bad-version") {
+      yield* fs.writeFileString(policyPath, JSON.stringify({ schemaVersion: 2 }));
+      env = { ...env, T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath };
+    } else if (kind === "unknown-key") {
+      yield* fs.writeFileString(
+        policyPath,
+        JSON.stringify({ schemaVersion: 1, protectArchived: true }),
+      );
+      env = { ...env, T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath };
+    } else if (kind === "bad-env-compacted") {
+      env = { ...env, T3CODE_ACTIVE_COMPACTED_STEP_DAYS: "2" };
+    } else if (kind === "corrupt-default-with-active-off") {
+      yield* fs.writeFileString(policyPath, "{not valid json");
+      env = { T3CODE_ACTIVE_STEP_RETENTION_POLICY_PATH: policyPath };
+    } else {
+      env = { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "maybe" };
+    }
+
+    const passDone = yield* Deferred.make<void>();
+    let pruneStepsCalls = 0;
+    const spyFs = FileSystem.FileSystem.of({
+      ...fs,
+      writeFileString: (target, data, options) =>
+        fs
+          .writeFileString(target, data, options)
+          .pipe(
+            Effect.tap(() =>
+              target.endsWith("compacted-at-v2")
+                ? Deferred.succeed(passDone, undefined)
+                : Effect.void,
+            ),
+          ),
+    });
+    const maintenanceLayer = Layer.succeed(
+      ProjectionMaintenance.ProjectionMaintenanceV2,
+      ProjectionMaintenance.ProjectionMaintenanceV2.of({
+        pruneEventStore: () =>
+          Effect.succeed({
+            deletedEventCount: 0,
+            deletedReceiptCount: 0,
+            purgedRowCount: 0,
+            reclaimableBytes: 0,
+          }),
+        purgeDeletedThread: () => Effect.succeed(0),
+        pruneSteps: () =>
+          Effect.sync(() => {
+            pruneStepsCalls += 1;
+            return { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
+          }),
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      yield* DatabaseStorage.DatabaseStorage;
+      yield* TestClock.adjust("2 minutes");
+      yield* Deferred.await(passDone);
+      assert.equal(pruneStepsCalls, 0);
+      assert.isAbove(warnings.length, 0);
+    }).pipe(
+      Effect.provide(
+        DatabaseStorage.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, spyFs)),
+          Layer.provide(maintenanceLayer),
+          Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: true })),
+          Layer.provideMerge(makeFakePageSqlLayer()),
+          Layer.provideMerge(testConfig),
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          Layer.provide(Logger.layer([logger], { mergeWithExisting: false })),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
