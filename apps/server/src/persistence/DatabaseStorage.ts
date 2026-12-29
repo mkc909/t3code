@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -142,64 +143,98 @@ const make = Effect.gen(function* () {
     Effect.map((wal) => Number(wal.size) > WAL_SIZE_LIMIT_BYTES),
     Effect.orElseSucceed(() => false),
   );
-
-  const reclaim = Effect.suspend(() => {
-    let reclaimed = 0;
-    let heldMs = 0;
-    // Waiting for the writer is interruptible. Once posted, count the completed write before stopping.
-    const reclaimBatch = Effect.fnUntraced(function* (pages: number) {
+  const checkpointWalPassive = Effect.scoped(
+    Effect.gen(function* () {
       const writer = yield* sql.reserve;
-      const startedAt = yield* Clock.monotonicTimeNanos;
-      const freed = yield* writer
-        .execute(`PRAGMA incremental_vacuum(${pages})`, [], undefined)
-        .pipe(
-          Effect.map((rows) => {
-            reclaimed += rows.length;
-            return rows.length;
-          }),
-          Effect.uninterruptible,
+      yield* writer
+        .execute("PRAGMA wal_checkpoint(PASSIVE)", [], undefined)
+        .pipe(Effect.uninterruptible);
+    }),
+  ).pipe(Effect.catch((cause) => Effect.logWarning("WAL passive checkpoint failed", { cause })));
+  const reclaimPermit = yield* Semaphore.make(1);
+  let warnedLegacyAutoVacuum = false;
+
+  const reclaim = reclaimPermit
+    .withPermitsIfAvailable(1)(
+      Effect.suspend(() => {
+        let reclaimed = 0;
+        let heldMs = 0;
+        // Waiting for the writer is interruptible. Once posted, count the completed write before stopping.
+        const reclaimBatch = Effect.fnUntraced(function* (pages: number) {
+          const writer = yield* sql.reserve;
+          const startedAt = yield* Clock.monotonicTimeNanos;
+          const freed = yield* writer
+            .execute(`PRAGMA incremental_vacuum(${pages})`, [], undefined)
+            .pipe(
+              Effect.map((rows) => {
+                reclaimed += rows.length;
+                return rows.length;
+              }),
+              Effect.uninterruptible,
+            );
+          heldMs = Number((yield* Clock.monotonicTimeNanos) - startedAt) / 1_000_000;
+          return freed;
+        }, Effect.scoped);
+        return Effect.gen(function* () {
+          const { autoVacuum, incrementalVacuum, pageSize } = yield* readLayout;
+          if (!incrementalVacuum) {
+            if (autoVacuum === 0 && !warnedLegacyAutoVacuum) {
+              const pages = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+              const reclaimableBytes = (pages[0]?.freelist_count ?? 0) * pageSize;
+              if (reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES) {
+                warnedLegacyAutoVacuum = true;
+                yield* Effect.logWarning(
+                  `Database has ${formatGiB(reclaimableBytes)} reclaimable with auto_vacuum = NONE. Stop T3 Code and run offline repair to enable auto_vacuum = INCREMENTAL: ${compactCommand}`,
+                );
+              }
+            }
+            return;
+          }
+          const pages = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+          const free = pages[0]?.freelist_count ?? 0;
+          const backlog = free * pageSize >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
+          const limit = backlog ? free : Math.min(free, RECLAIM_PAGES_PER_PASS);
+          let publishedAt = yield* Clock.monotonicTimeNanos;
+          let walCheckedAt: bigint | undefined;
+          let attemptedWalCheckpoint = false;
+          while (reclaimed < limit) {
+            // Immediately rejoining the writer queue increases foreground write latency.
+            if (reclaimed > 0) yield* Effect.sleep(Math.max(2, heldMs * RECLAIM_REST_FACTOR));
+            const now = yield* Clock.monotonicTimeNanos;
+            // Giving back a backlog can take hours. Settings shows it shrink.
+            if (now - publishedAt >= 60_000_000_000n) {
+              yield* publishStatus;
+              publishedAt = now;
+            }
+            const batch = Math.min(RECLAIM_BATCH_SIZE, limit - reclaimed);
+            // A foreground write can reuse free pages between batches.
+            if ((yield* reclaimBatch(batch)) < batch) break;
+            // While a reader holds a snapshot, as the launcher's backup before an update does, the WAL only
+            // grows. Checked after a batch, because it takes a commit to shrink the file once the reader ends.
+            if (walCheckedAt === undefined || now - walCheckedAt >= 1_000_000_000n) {
+              walCheckedAt = now;
+              if (yield* walOverLimit) {
+                if (attemptedWalCheckpoint) break;
+                attemptedWalCheckpoint = true;
+                yield* checkpointWalPassive;
+                if (yield* walOverLimit) break;
+              }
+            }
+          }
+        }).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimed)),
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning("Database space reclamation failed", { cause }),
+          ),
+          // The pass owns the span; tracing each batch floods the server trace.
+          Effect.withTracerEnabled(false),
+          Effect.withSpan("DatabaseStorage.reclaim"),
         );
-      heldMs = Number((yield* Clock.monotonicTimeNanos) - startedAt) / 1_000_000;
-      return freed;
-    }, Effect.scoped);
-    return Effect.gen(function* () {
-      const { incrementalVacuum, pageSize } = yield* readLayout;
-      if (!incrementalVacuum) return;
-      const pages = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-      const free = pages[0]?.freelist_count ?? 0;
-      const backlog = free * pageSize >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
-      const limit = backlog ? free : Math.min(free, RECLAIM_PAGES_PER_PASS);
-      let publishedAt = yield* Clock.monotonicTimeNanos;
-      let walCheckedAt: bigint | undefined;
-      while (reclaimed < limit) {
-        // Immediately rejoining the writer queue increases foreground write latency.
-        if (reclaimed > 0) yield* Effect.sleep(Math.max(2, heldMs * RECLAIM_REST_FACTOR));
-        const now = yield* Clock.monotonicTimeNanos;
-        // Giving back a backlog can take hours. Settings shows it shrink.
-        if (now - publishedAt >= 60_000_000_000n) {
-          yield* publishStatus;
-          publishedAt = now;
-        }
-        const batch = Math.min(RECLAIM_BATCH_SIZE, limit - reclaimed);
-        // A foreground write can reuse free pages between batches.
-        if ((yield* reclaimBatch(batch)) < batch) break;
-        // While a reader holds a snapshot, as the launcher's backup before an update does, the WAL only
-        // grows. Checked after a batch, because it takes a commit to shrink the file once the reader ends.
-        if (walCheckedAt === undefined || now - walCheckedAt >= 1_000_000_000n) {
-          walCheckedAt = now;
-          if (yield* walOverLimit) break;
-        }
-      }
-    }).pipe(
-      Effect.ensuring(
-        Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimed)),
-      ),
-      Effect.catch((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
-      // The pass owns the span; tracing each batch floods the server trace.
-      Effect.withTracerEnabled(false),
-      Effect.withSpan("DatabaseStorage.reclaim"),
-    );
-  });
+      }),
+    )
+    .pipe(Effect.asVoid);
 
   // Even a pass that deletes nothing scans the event store. Persist completion
   // so restarting does not trigger another scan before the six-hour interval.
@@ -270,6 +305,7 @@ const make = Effect.gen(function* () {
     Effect.sleep(firstCompactionDelay).pipe(
       Effect.andThen(
         compact.pipe(
+          Effect.andThen(reclaim),
           Effect.andThen(publishStatus),
           Effect.repeat(Schedule.spaced(COMPACTION_INTERVAL)),
         ),

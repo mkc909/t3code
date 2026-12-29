@@ -924,8 +924,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         readonly betweenPages?: Effect.Effect<void>;
       } = {}) {
         const now = yield* DateTime.now;
+        const deletedIdleStepCount = yield* steps.deleteIdleSteps(now, betweenPages);
+        const deletedActiveStepCount = yield* steps.deleteActiveThreadSteps(now, betweenPages);
         return {
-          deletedStepCount: yield* steps.deleteIdleSteps(now, betweenPages),
+          deletedStepCount: deletedIdleStepCount + deletedActiveStepCount,
           expiredOutputCount: yield* steps.expireCompactedOutput(now, betweenPages),
           deletedNodeCount: yield* steps.deleteStepNodes(betweenPages),
         };
