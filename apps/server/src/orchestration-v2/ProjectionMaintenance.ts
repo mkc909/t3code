@@ -14,6 +14,7 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import type { ActiveStepRetentionPolicy } from "./ActiveStepRetentionPolicy.ts";
 import { expiredOutputMark, makeStepRetention, shownThreads } from "./StepRetention.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
@@ -55,6 +56,7 @@ export interface ProjectionMaintenanceV2Shape {
   readonly pruneSteps: (options?: {
     readonly betweenPages?: Effect.Effect<void>;
     readonly includeActiveThreads?: boolean;
+    readonly activeThreadPolicy?: ActiveStepRetentionPolicy;
   }) => Effect.Effect<
     {
       readonly deletedStepCount: number;
@@ -924,14 +926,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       function* ({
         betweenPages = Effect.void,
         includeActiveThreads = false,
+        activeThreadPolicy,
       }: {
         readonly betweenPages?: Effect.Effect<void>;
         readonly includeActiveThreads?: boolean;
+        readonly activeThreadPolicy?: ActiveStepRetentionPolicy;
       } = {}) {
         const now = yield* DateTime.now;
         const deletedIdleStepCount = yield* steps.deleteIdleSteps(now, betweenPages);
         const deletedActiveStepCount = includeActiveThreads
-          ? yield* steps.deleteActiveThreadSteps(now, betweenPages)
+          ? yield* steps.deleteActiveThreadSteps(now, betweenPages, activeThreadPolicy)
           : 0;
         return {
           deletedStepCount: deletedIdleStepCount + deletedActiveStepCount,

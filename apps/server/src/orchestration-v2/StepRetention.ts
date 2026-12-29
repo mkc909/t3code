@@ -5,6 +5,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  COMPACTED_OUTPUT_DAYS,
+  DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
+  validateActiveStepRetentionPolicy,
+  type ActiveStepRetentionPolicy,
+} from "./ActiveStepRetentionPolicy.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./ProjectionStore.ts";
 import { DEFERRED_WORK_ITEM_TYPES, STEP_NODE_ITEM_TYPES } from "./threadHistoryPaging.ts";
 import { expireToolItemOutput } from "./toolItemStorage.ts";
@@ -12,12 +18,6 @@ import { expireToolItemOutput } from "./toolItemStorage.ts";
 // A subagent's answer is stored in its parent, so its own steps age out first.
 const SUBAGENT_IDLE_DAYS = 2;
 const THREAD_IDLE_DAYS = 30;
-// Agents still look up output from just before a compaction for some hours after it.
-const COMPACTED_OUTPUT_DAYS = 2;
-const ACTIVE_THREAD_RETAINED_RUNS = 50;
-const ACTIVE_THREAD_STEP_RETENTION_DAYS = 2;
-// Strictly greater than COMPACTED_OUTPUT_DAYS so output shrinks at 48h before steps age out at 7d.
-const ACTIVE_COMPACTED_STEP_DAYS = 7;
 
 const THREAD_PAGE_SIZE = 500;
 const STEP_SCAN_PAGE_SIZE = 200;
@@ -357,12 +357,36 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       AND compaction.updated_at >= item.updated_at
   )`;
 
+  const buildActiveThreadProtected = (policy: ActiveStepRetentionPolicy) => {
+    // Cheap scalar checks run before the recursive shownThreads CTE, and every clause yields 0 or 1.
+    const clauses = [];
+    if (policy.protectArchivedThreads) {
+      clauses.push(sql`thread.archived_at IS NOT NULL`);
+    }
+    if (policy.protectedThreadIds.length > 0) {
+      clauses.push(sql`thread.thread_id IN ${sql.in(policy.protectedThreadIds)}`);
+    }
+    if (policy.protectedProjectIds.length > 0) {
+      clauses.push(sql`thread.project_id IN ${sql.in(policy.protectedProjectIds)}`);
+    }
+    if (policy.protectPinnedThreads) {
+      clauses.push(
+        sql`(CASE WHEN json_valid(thread.payload_json)
+          THEN json_extract(thread.payload_json, '$.pinnedAt') IS NOT NULL ELSE 1 END)`,
+      );
+    }
+    clauses.push(protectedThread);
+    const combined = clauses.reduce((acc, clause) => sql`${acc} OR ${clause}`);
+    return sql`(${combined})`;
+  };
+
   const deleteMatchingSteps = Effect.fnUntraced(function* (
     threadId: string,
     eligible: typeof unread,
     maxOrdinal: number | null,
     betweenPages: Effect.Effect<void>,
     candidateNodeIds: Set<string>,
+    threadProtected = protectedThread,
   ) {
     const upperBound = maxOrdinal === null ? sql`` : sql`AND item.ordinal < ${maxOrdinal}`;
     let deleted = 0;
@@ -401,7 +425,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                   SELECT 1 FROM orchestration_v2_projection_threads AS thread
                   WHERE thread.thread_id = ${threadId}
                     AND thread.deleted_at IS NULL
-                    AND NOT ${protectedThread}
+                    AND NOT ${threadProtected}
                 )
               RETURNING turn_item_id AS id, node_id
             `;
@@ -422,12 +446,23 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
   const deleteActiveThreadSteps = Effect.fnUntraced(function* (
     now: DateTime.Utc,
     betweenPages: Effect.Effect<void>,
+    rawPolicy: ActiveStepRetentionPolicy = DEFAULT_ACTIVE_STEP_RETENTION_POLICY,
   ) {
+    const validated = validateActiveStepRetentionPolicy(rawPolicy);
+    if (!validated.ok) {
+      yield* Effect.logWarning(
+        "Invalid active step retention policy; skipping active thread step pruning",
+        { reason: validated.reason },
+      );
+      return 0;
+    }
+    const policy = validated.policy;
+    const activeProtectedThread = buildActiveThreadProtected(policy);
     const activeStepCutoff = DateTime.formatIso(
-      DateTime.subtract(now, { days: ACTIVE_THREAD_STEP_RETENTION_DAYS }),
+      DateTime.subtract(now, { days: policy.stepRetentionDays }),
     );
     const compactedStepCutoff = DateTime.formatIso(
-      DateTime.subtract(now, { days: ACTIVE_COMPACTED_STEP_DAYS }),
+      DateTime.subtract(now, { days: policy.compactedStepDays }),
     );
     const compactedPastCutoff = compactedPast(compactedStepCutoff);
     const compactedEligible = sql`
@@ -471,7 +506,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
               INDEXED BY orchestration_v2_projection_runs_thread_ordinal_idx
             WHERE run.thread_id = thread.thread_id
             ORDER BY run.ordinal DESC
-            LIMIT 1 OFFSET ${ACTIVE_THREAD_RETAINED_RUNS - 1}
+            LIMIT 1 OFFSET ${policy.retainedRuns - 1}
           ) AS retain_from_ordinal,
           (
             SELECT MAX(compaction.ordinal) FROM orchestration_v2_projection_turn_items AS compaction
@@ -482,7 +517,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
         FROM orchestration_v2_projection_threads AS thread
         WHERE thread.rowid > ${cursor}
           AND thread.deleted_at IS NULL
-          AND NOT ${protectedThread}
+          AND NOT ${activeProtectedThread}
         ORDER BY thread.rowid LIMIT ${THREAD_PAGE_SIZE}
       `.pipe(NodeSqliteClient.readOnly);
       yield* betweenPages;
@@ -509,6 +544,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             null,
             betweenPages,
             candidateNodeIds,
+            activeProtectedThread,
           );
         }
 
@@ -519,6 +555,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             thread.max_compaction_ordinal,
             betweenPages,
             candidateNodeIds,
+            activeProtectedThread,
           );
         }
 
