@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous UUID generation for cache base snapshots.
+import * as NodeCrypto from "node:crypto";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import { UsageReadError } from "@t3tools/contracts/usage";
@@ -11,6 +13,7 @@ import type {
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
@@ -25,16 +28,23 @@ import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
+  ANTIGRAVITY_CACHE_CHANGES_FILE_NAME,
   ANTIGRAVITY_CACHE_FILE_NAME,
   antigravityRateModel,
-  decodeAntigravityUsageCache,
-  encodeAntigravityUsageCache,
+  canReadAntigravityUsageFromCache,
+  decodeAntigravityUsageCacheChanges,
+  decodeAntigravityUsageCacheDocument,
+  encodeAntigravityUsageCacheChangesSnapshot,
+  encodeAntigravityUsageCacheSnapshot,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   readAntigravityUsageFromCache,
+  type CachedDatabase,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 2_000;
+const DEFAULT_PERSIST_DEBOUNCE_MS = 60_000;
+const DELTA_MIN_COMPACTION_ENTRIES = 8;
+const DELTA_COMPACTION_RATIO = 0.25;
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
 );
@@ -62,31 +72,123 @@ const make = Effect.gen(function* () {
   const host = yield* ProviderHost.ProviderHost;
   const cache = makeAntigravityUsageCache();
   const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+  const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
+  const persistDebounceMs = yield* Config.Finite("T3CODE_USAGE_CACHE_PERSIST_DEBOUNCE_MS").pipe(
+    Config.withDefault(DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.orElseSucceed(() => DEFAULT_PERSIST_DEBOUNCE_MS),
+    Effect.map((ms) => Math.max(0, Math.floor(ms))),
+  );
 
   const ensureLoaded = yield* Effect.cached(
-    fileSystem.readFileString(cachePath).pipe(
-      Effect.flatMap((raw) => decodeCacheFile(raw)),
-      Effect.catchCause(() => Effect.succeed(null)),
-      Effect.map((document) => {
-        for (const [canonical, entry] of decodeAntigravityUsageCache(document)) {
-          cache.databases.set(canonical, entry);
+    Effect.gen(function* () {
+      const baseDoc = yield* fileSystem.readFileString(cachePath).pipe(
+        Effect.flatMap((raw) => decodeCacheFile(raw)),
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      const decoded = decodeAntigravityUsageCacheDocument(baseDoc);
+      for (const [canonical, entry] of decoded.databases) {
+        cache.databases.set(canonical, entry);
+      }
+      cache.baseId = decoded.baseId;
+      cache.baseEntryCount = decoded.databases.size;
+      if (decoded.baseId !== undefined) {
+        const changesDoc = yield* fileSystem.readFileString(changesPath).pipe(
+          Effect.flatMap((raw) => decodeCacheFile(raw)),
+          Effect.catchCause(() => Effect.succeed(null)),
+        );
+        const overlay = decodeAntigravityUsageCacheChanges(changesDoc, decoded.baseId);
+        if (overlay !== null) {
+          for (const canonical of overlay.deleted) {
+            cache.databases.delete(canonical);
+            cache.deletedKeys.add(canonical);
+          }
+          for (const [canonical, entry] of overlay.updated) {
+            cache.databases.set(canonical, entry);
+            cache.deletedKeys.delete(canonical);
+            cache.dirtyKeys.add(canonical);
+          }
         }
-      }),
-    ),
+      }
+    }),
   );
 
   const persistNow = Effect.gen(function* () {
     if (!cache.dirty) return;
     cache.dirty = false;
-    yield* Effect.sync(() => encodeAntigravityUsageCache(cache)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
+    const wasUrgent = cache.flushUrgent;
+    cache.flushUrgent = false;
+    const baseId = cache.baseId;
+    const changedKeys = new Set(cache.dirtyKeys);
+    const deletedKeys = new Set(cache.deletedKeys);
+    const deltaThreshold = Math.max(
+      DELTA_MIN_COMPACTION_ENTRIES,
+      Math.floor(cache.baseEntryCount * DELTA_COMPACTION_RATIO),
+    );
+    const deltaCount = changedKeys.size + deletedKeys.size;
+    const writeDelta = baseId !== undefined && deltaCount > 0 && deltaCount <= deltaThreshold;
+    const snapshotEntries = writeDelta ? undefined : new Map(cache.databases);
+    const deltaUpdated: Array<readonly [string, CachedDatabase]> = [];
+    const deltaDeleted = new Set(deletedKeys);
+    if (writeDelta) {
+      for (const key of changedKeys) {
+        const entry = cache.databases.get(key);
+        if (entry !== undefined) {
+          deltaUpdated.push([key, entry]);
+          deltaDeleted.delete(key);
+        } else {
+          deltaDeleted.add(key);
+        }
+      }
+    }
+    const nextBaseId = writeDelta ? baseId : NodeCrypto.randomUUID();
+    const targetPath = writeDelta ? changesPath : cachePath;
+    yield* Effect.sync(() =>
+      writeDelta
+        ? encodeAntigravityUsageCacheChangesSnapshot(deltaUpdated, [...deltaDeleted], nextBaseId)
+        : encodeAntigravityUsageCacheSnapshot(snapshotEntries!, nextBaseId),
+    ).pipe(
+      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: targetPath, contents })),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.andThen(
+        writeDelta
+          ? Effect.sync(() => {
+              for (const [key, entry] of deltaUpdated) {
+                if (cache.databases.get(key) === entry) {
+                  cache.unpersistedKeys.delete(key);
+                }
+              }
+            })
+          : Effect.gen(function* () {
+              cache.baseId = nextBaseId;
+              cache.baseEntryCount = snapshotEntries!.size;
+              for (const [key, entry] of snapshotEntries!) {
+                if (cache.databases.get(key) === entry) {
+                  cache.unpersistedKeys.delete(key);
+                }
+              }
+              for (const key of changedKeys) {
+                if (
+                  snapshotEntries!.has(key) &&
+                  cache.databases.get(key) === snapshotEntries!.get(key)
+                ) {
+                  cache.dirtyKeys.delete(key);
+                }
+              }
+              for (const key of deletedKeys) {
+                if (!snapshotEntries!.has(key) && !cache.databases.has(key)) {
+                  cache.deletedKeys.delete(key);
+                }
+              }
+              yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
+            }),
+      ),
       Effect.catchCause(() =>
         Effect.sync(() => {
           cache.dirty = true;
+          if (wasUrgent) cache.flushUrgent = true;
         }),
       ),
     );
@@ -105,9 +207,18 @@ const make = Effect.gen(function* () {
     );
 
   const schedulePersist = Effect.suspend(() => {
-    if (!cache.dirty || debounceFiber !== undefined) return Effect.void;
+    if (!cache.dirty && !cache.flushUrgent) return Effect.void;
+    if (cache.flushUrgent || persistDebounceMs === 0) {
+      const waiting = debounceFiber;
+      debounceFiber = undefined;
+      return (waiting !== undefined ? Fiber.interrupt(waiting) : Effect.void).pipe(
+        Effect.andThen(trackPersist(persistNow)),
+        Effect.asVoid,
+      );
+    }
+    if (debounceFiber !== undefined) return Effect.void;
     return Effect.forkDetach(
-      Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(
+      Effect.sleep(Duration.millis(persistDebounceMs)).pipe(
         Effect.ensuring(
           Effect.sync(() => {
             debounceFiber = undefined;
@@ -254,7 +365,11 @@ const make = Effect.gen(function* () {
     const dirs = [...conversationDirs];
     const rootsKey = dirs.join("\0");
 
-    if (fromMemory && (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0)) {
+    if (
+      fromMemory &&
+      (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0) &&
+      canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
+    ) {
       const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
         Effect.provideService(Path.Path, path),
       );
@@ -269,7 +384,8 @@ const make = Effect.gen(function* () {
       maxStaleMs > 0 &&
       cache.resolved?.rootsKey === rootsKey &&
       cache.lastScannedAtMs > 0 &&
-      nowMs - cache.lastScannedAtMs <= maxStaleMs
+      nowMs - cache.lastScannedAtMs <= maxStaleMs &&
+      canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
     ) {
       const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
         Effect.provideService(Path.Path, path),
@@ -285,7 +401,8 @@ const make = Effect.gen(function* () {
           maxStaleMs > 0 &&
           cache.resolved?.rootsKey === rootsKey &&
           cache.lastScannedAtMs > 0 &&
-          insideNowMs - cache.lastScannedAtMs <= maxStaleMs
+          insideNowMs - cache.lastScannedAtMs <= maxStaleMs &&
+          canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
         ) {
           const cachedResult = yield* readAntigravityUsageFromCache(
             dirs,
@@ -305,7 +422,7 @@ const make = Effect.gen(function* () {
         );
         // Never mark a partial scan fresh; a transient DB lock must retry on the next read.
         cache.lastScannedAtMs = result.errors.length === 0 ? yield* Clock.currentTimeMillis : 0;
-        if (cache.dirty) yield* schedulePersist;
+        if (cache.dirty || cache.flushUrgent) yield* schedulePersist;
         return buildScanned(dirs, result, false);
       }),
     );
