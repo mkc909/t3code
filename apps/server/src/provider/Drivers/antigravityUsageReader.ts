@@ -544,7 +544,7 @@ export interface AntigravityResolvedSnapshot {
   readonly errors: readonly string[];
   readonly existingDirs: ReadonlySet<string>;
   readonly liveCoveredSinceMs: number;
-  readonly oldestRecordTimestampMs: number | undefined;
+  readonly oldestCandidateTimestampMs: number | undefined;
 }
 
 interface AntigravityProvisionalResolution {
@@ -776,10 +776,19 @@ function decodeDatabaseMap(
     }
     const sinceField = coveredSinceMs > 0 ? { coveredSinceMs } : {};
     if (entry.n === true) {
+      if (strict && Object.keys(raw).some((key) => key !== "f" && key !== "n" && key !== "s")) {
+        return null;
+      }
       databases.set(canonical, { fingerprint: entry.f, data: null, ...sinceField });
       continue;
     }
-    if (entry.n !== undefined || !Array.isArray(entry.m) || !Array.isArray(entry.c)) {
+    if (
+      entry.n !== undefined ||
+      (strict &&
+        Object.keys(raw).some((key) => key !== "f" && key !== "m" && key !== "c" && key !== "s")) ||
+      !Array.isArray(entry.m) ||
+      !Array.isArray(entry.c)
+    ) {
       if (strict) return null;
       continue;
     }
@@ -1162,8 +1171,8 @@ export const canReadAntigravityUsageFromCache = (
   if (cache.resolved?.rootsKey === rootsKey) {
     return (
       cache.resolved.liveCoveredSinceMs <= requiredSinceMs &&
-      (cache.resolved.oldestRecordTimestampMs === undefined ||
-        cache.resolved.oldestRecordTimestampMs >= retentionCutoffMs)
+      (cache.resolved.oldestCandidateTimestampMs === undefined ||
+        cache.resolved.oldestCandidateTimestampMs >= retentionCutoffMs)
     );
   }
   for (const [canonical, entry] of cache.databases) {
@@ -1519,11 +1528,14 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
 
   const allFiles =
     reuseProvisionalResolution(provisional, pending) ?? (yield* resolveCandidates(pending));
-  let oldestRecordTimestampMs: number | undefined;
-  for (const file of allFiles) {
-    for (const record of file.records) {
-      if (oldestRecordTimestampMs === undefined || record.timestampMs < oldestRecordTimestampMs) {
-        oldestRecordTimestampMs = record.timestampMs;
+  let oldestCandidateTimestampMs: number | undefined;
+  for (const entry of pending) {
+    for (const { record } of entry.data.candidates) {
+      if (
+        oldestCandidateTimestampMs === undefined ||
+        record.timestampMs < oldestCandidateTimestampMs
+      ) {
+        oldestCandidateTimestampMs = record.timestampMs;
       }
     }
   }
@@ -1535,7 +1547,7 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
       errors: [...errors],
       existingDirs,
       liveCoveredSinceMs,
-      oldestRecordTimestampMs,
+      oldestCandidateTimestampMs,
     };
   }
   return { files: filterFilesBySinceMs(allFiles, sinceMs), errors, existingDirs };
