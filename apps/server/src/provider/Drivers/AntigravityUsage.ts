@@ -25,16 +25,21 @@ import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
+  ANTIGRAVITY_CACHE_CHANGES_FILE_NAME,
   ANTIGRAVITY_CACHE_FILE_NAME,
   antigravityRateModel,
-  decodeAntigravityUsageCache,
+  decodeAntigravityUsageCacheChanges,
+  decodeAntigravityUsageCacheDocument,
   encodeAntigravityUsageCache,
+  encodeAntigravityUsageCacheChanges,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   readAntigravityUsageFromCache,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 60_000;
+const DELTA_MIN_COMPACTION_ENTRIES = 8;
+const DELTA_COMPACTION_RATIO = 0.25;
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
 );
@@ -62,28 +67,98 @@ const make = Effect.gen(function* () {
   const host = yield* ProviderHost.ProviderHost;
   const cache = makeAntigravityUsageCache();
   const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+  const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
+  let snapshotSeq = 0;
 
   const ensureLoaded = yield* Effect.cached(
-    fileSystem.readFileString(cachePath).pipe(
-      Effect.flatMap((raw) => decodeCacheFile(raw)),
-      Effect.catchCause(() => Effect.succeed(null)),
-      Effect.map((document) => {
-        for (const [canonical, entry] of decodeAntigravityUsageCache(document)) {
-          cache.databases.set(canonical, entry);
+    Effect.gen(function* () {
+      const baseDoc = yield* fileSystem.readFileString(cachePath).pipe(
+        Effect.flatMap((raw) => decodeCacheFile(raw)),
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      const decoded = decodeAntigravityUsageCacheDocument(baseDoc);
+      for (const [canonical, entry] of decoded.databases) {
+        cache.databases.set(canonical, entry);
+      }
+      cache.baseId = decoded.baseId;
+      cache.baseEntryCount = decoded.databases.size;
+      if (decoded.baseId !== undefined) {
+        const changesDoc = yield* fileSystem.readFileString(changesPath).pipe(
+          Effect.flatMap((raw) => decodeCacheFile(raw)),
+          Effect.catchCause(() => Effect.succeed(null)),
+        );
+        const overlay = decodeAntigravityUsageCacheChanges(changesDoc, decoded.baseId);
+        if (overlay !== null) {
+          for (const canonical of overlay.deleted) {
+            cache.databases.delete(canonical);
+            cache.deletedKeys.add(canonical);
+          }
+          for (const [canonical, entry] of overlay.updated) {
+            cache.databases.set(canonical, entry);
+            cache.deletedKeys.delete(canonical);
+            cache.dirtyKeys.add(canonical);
+          }
         }
-      }),
-    ),
+      }
+    }),
   );
 
   const persistNow = Effect.gen(function* () {
     if (!cache.dirty) return;
     cache.dirty = false;
-    yield* Effect.sync(() => encodeAntigravityUsageCache(cache)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
+    const baseId = cache.baseId;
+    const changedKeys = new Set(cache.dirtyKeys);
+    const deletedKeys = new Set(cache.deletedKeys);
+    const deltaThreshold = Math.max(
+      DELTA_MIN_COMPACTION_ENTRIES,
+      Math.floor(cache.baseEntryCount * DELTA_COMPACTION_RATIO),
+    );
+    const deltaCount = changedKeys.size + deletedKeys.size;
+    const writeDelta = baseId !== undefined && deltaCount > 0 && deltaCount <= deltaThreshold;
+    const snapshotEntries = writeDelta ? undefined : new Map(cache.databases);
+    const nextBaseId = writeDelta
+      ? baseId
+      : yield* Clock.currentTimeMillis.pipe(
+          Effect.flatMap((nowMs) =>
+            digest.digest(
+              Digest.sha256,
+              new TextEncoder().encode(`${nowMs}:${++snapshotSeq}:${snapshotEntries!.size}`),
+            ),
+          ),
+          Effect.map((bytes) =>
+            Array.from(bytes.slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+          ),
+        );
+    const targetPath = writeDelta ? changesPath : cachePath;
+    yield* Effect.sync(() =>
+      writeDelta
+        ? encodeAntigravityUsageCacheChanges(cache, nextBaseId, changedKeys, deletedKeys)
+        : encodeAntigravityUsageCache(cache, nextBaseId),
+    ).pipe(
+      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: targetPath, contents })),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.andThen(
+        writeDelta
+          ? Effect.void
+          : Effect.gen(function* () {
+              cache.baseId = nextBaseId;
+              cache.baseEntryCount = snapshotEntries!.size;
+              for (const key of changedKeys) {
+                if (cache.databases.get(key) === snapshotEntries!.get(key)) {
+                  cache.dirtyKeys.delete(key);
+                }
+              }
+              for (const key of deletedKeys) {
+                if (!cache.databases.has(key)) {
+                  cache.deletedKeys.delete(key);
+                }
+              }
+              yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
+            }),
+      ),
       Effect.catchCause(() =>
         Effect.sync(() => {
           cache.dirty = true;

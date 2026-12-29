@@ -149,7 +149,7 @@ interface CachedRootScan {
 const OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
 const OPENCODE_CACHE_VERSION = 4 as const;
 const OPENCODE_DB_NAME_PATTERN = /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/;
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 60_000;
 
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
@@ -430,6 +430,15 @@ const LEGACY_STAT_CONCURRENCY = 4;
 // Batch stats so huge directories do not stay in memory.
 const LEGACY_STAT_BATCH = 256;
 
+const pruneRecordsByRetention = (
+  records: readonly UsageRecord[],
+  retentionCutoffMs: number,
+): readonly UsageRecord[] => {
+  if (retentionCutoffMs <= 0) return records;
+  const kept = records.filter((record) => record.timestampMs >= retentionCutoffMs);
+  return kept.length === records.length ? records : kept;
+};
+
 export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
   root: string,
   sinceMs: number,
@@ -508,7 +517,16 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       cachedSnapshot.coveredSinceMs <= sinceMs
     ) {
       if (cachedSnapshot.missingTables) error = true;
-      for (const record of cachedSnapshot.records) append(file.records, record);
+      const pruned = pruneRecordsByRetention(cachedSnapshot.records, retentionCutoffMs);
+      if (pruned !== cachedSnapshot.records) {
+        dbSnapshotCache.set(file.path, {
+          ...cachedSnapshot,
+          coveredSinceMs: Math.max(cachedSnapshot.coveredSinceMs, retentionCutoffMs),
+          records: pruned,
+        });
+        snapshotChanged = true;
+      }
+      for (const record of pruned) append(file.records, record);
       continue;
     }
     const dbRecords: UsageRecord[] = [];
@@ -716,11 +734,12 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       }),
     );
     if (!sqlFailed) {
+      const pruned = pruneRecordsByRetention(dbRecords, retentionCutoffMs);
       dbSnapshotCache.set(file.path, {
         fullStamp,
-        coveredSinceMs: sinceMs,
+        coveredSinceMs: pruned !== dbRecords ? Math.max(sinceMs, retentionCutoffMs) : sinceMs,
         missingTables,
-        records: dbRecords,
+        records: pruned,
       });
       snapshotChanged = true;
     }

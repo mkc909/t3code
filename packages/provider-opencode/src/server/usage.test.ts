@@ -6,7 +6,9 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -924,6 +926,94 @@ describe("openCodeUsageReader", () => {
             .map((r) => r.dedupeKey),
           [],
         );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "debounces disk persistence for 60s and prunes records older than retentionCutoffMs",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "opencode-retention-" });
+        const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "opencode-retention-state-",
+        });
+        const dbPath = path.join(dir, "opencode.db");
+        const oldMs = 1780000000000;
+        const newMs = 1780100000000;
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+          );
+          const ins = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)");
+          for (const [id, ts] of [
+            ["msg-old", oldMs],
+            ["msg-new", newMs],
+          ] as const) {
+            ins.run(
+              id,
+              "ses-ret",
+              ts,
+              ts,
+              JSON.stringify({
+                id,
+                sessionID: "ses-ret",
+                role: "assistant",
+                modelID: "claude-sonnet-4",
+                providerID: "anthropic",
+                time: { created: ts },
+                tokens: { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+              }),
+            );
+          }
+        } finally {
+          db.close();
+        }
+        const cachePath = path.join(stateDir, "usage-opencode-cache-v1.json");
+        const scanInput = {
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("opencode"),
+              config: undefined,
+              environment: { OPENCODE_DATA_DIR: dir },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+          stateDir,
+        };
+        if (openCodeUsageReader.kind !== "scan") throw new Error("Expected a scan reader");
+
+        yield* openCodeUsageReader
+          .scan(scanInput)
+          .pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(HostProcess.HomeDirectory, dir),
+          );
+        yield* TestClock.adjust(Duration.seconds(59));
+        assert.isFalse(yield* fileSystem.exists(cachePath));
+        yield* TestClock.adjust(Duration.seconds(1));
+        yield* awaitOpenCodeUsageCachePersisted(stateDir);
+        const before = yield* fileSystem.readFileString(cachePath);
+        assert.include(before, "msg-old");
+        assert.include(before, "msg-new");
+
+        // Re-scan with a retention cutoff that expires msg-old; persisted cache drops it.
+        yield* openCodeUsageReader
+          .scan({ ...scanInput, retentionCutoffMs: newMs - 1000 })
+          .pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+            Effect.provideService(HostProcess.HomeDirectory, dir),
+          );
+        yield* awaitOpenCodeUsageCachePersisted(stateDir);
+        const after = yield* fileSystem.readFileString(cachePath);
+        assert.notInclude(after, "msg-old");
+        assert.include(after, "msg-new");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
