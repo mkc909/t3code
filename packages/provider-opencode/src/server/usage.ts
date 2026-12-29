@@ -517,6 +517,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       cachedSnapshot.coveredSinceMs <= sinceMs
     ) {
       if (cachedSnapshot.missingTables) error = true;
+      for (const record of cachedSnapshot.records) append(file.records, record);
       const pruned = pruneRecordsByRetention(cachedSnapshot.records, retentionCutoffMs);
       if (pruned !== cachedSnapshot.records) {
         dbSnapshotCache.set(file.path, {
@@ -526,7 +527,6 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         });
         snapshotChanged = true;
       }
-      for (const record of pruned) append(file.records, record);
       continue;
     }
     const dbRecords: UsageRecord[] = [];

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import { UsageReadError } from "@t3tools/contracts/usage";
@@ -28,13 +29,15 @@ import {
   ANTIGRAVITY_CACHE_CHANGES_FILE_NAME,
   ANTIGRAVITY_CACHE_FILE_NAME,
   antigravityRateModel,
+  canReadAntigravityUsageFromCache,
   decodeAntigravityUsageCacheChanges,
   decodeAntigravityUsageCacheDocument,
-  encodeAntigravityUsageCache,
-  encodeAntigravityUsageCacheChanges,
+  encodeAntigravityUsageCacheChangesSnapshot,
+  encodeAntigravityUsageCacheSnapshot,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   readAntigravityUsageFromCache,
+  type CachedDatabase,
 } from "./antigravityUsageReader.ts";
 
 const PERSIST_DEBOUNCE_MS = 60_000;
@@ -70,7 +73,6 @@ const make = Effect.gen(function* () {
   const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
-  let snapshotSeq = 0;
 
   const ensureLoaded = yield* Effect.cached(
     Effect.gen(function* () {
@@ -118,24 +120,25 @@ const make = Effect.gen(function* () {
     const deltaCount = changedKeys.size + deletedKeys.size;
     const writeDelta = baseId !== undefined && deltaCount > 0 && deltaCount <= deltaThreshold;
     const snapshotEntries = writeDelta ? undefined : new Map(cache.databases);
-    const nextBaseId = writeDelta
-      ? baseId
-      : yield* Clock.currentTimeMillis.pipe(
-          Effect.flatMap((nowMs) =>
-            digest.digest(
-              Digest.sha256,
-              new TextEncoder().encode(`${nowMs}:${++snapshotSeq}:${snapshotEntries!.size}`),
-            ),
-          ),
-          Effect.map((bytes) =>
-            Array.from(bytes.slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join(""),
-          ),
-        );
+    const deltaUpdated: Array<readonly [string, CachedDatabase]> = [];
+    const deltaDeleted = new Set(deletedKeys);
+    if (writeDelta) {
+      for (const key of changedKeys) {
+        const entry = cache.databases.get(key);
+        if (entry !== undefined) {
+          deltaUpdated.push([key, entry]);
+          deltaDeleted.delete(key);
+        } else {
+          deltaDeleted.add(key);
+        }
+      }
+    }
+    const nextBaseId = writeDelta ? baseId : NodeCrypto.randomUUID();
     const targetPath = writeDelta ? changesPath : cachePath;
     yield* Effect.sync(() =>
       writeDelta
-        ? encodeAntigravityUsageCacheChanges(cache, nextBaseId, changedKeys, deletedKeys)
-        : encodeAntigravityUsageCache(cache, nextBaseId),
+        ? encodeAntigravityUsageCacheChangesSnapshot(deltaUpdated, [...deltaDeleted], nextBaseId)
+        : encodeAntigravityUsageCacheSnapshot(snapshotEntries!, nextBaseId),
     ).pipe(
       Effect.flatMap((contents) => writeFileStringAtomically({ filePath: targetPath, contents })),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -147,12 +150,15 @@ const make = Effect.gen(function* () {
               cache.baseId = nextBaseId;
               cache.baseEntryCount = snapshotEntries!.size;
               for (const key of changedKeys) {
-                if (cache.databases.get(key) === snapshotEntries!.get(key)) {
+                if (
+                  snapshotEntries!.has(key) &&
+                  cache.databases.get(key) === snapshotEntries!.get(key)
+                ) {
                   cache.dirtyKeys.delete(key);
                 }
               }
               for (const key of deletedKeys) {
-                if (!cache.databases.has(key)) {
+                if (!snapshotEntries!.has(key) && !cache.databases.has(key)) {
                   cache.deletedKeys.delete(key);
                 }
               }
@@ -329,7 +335,11 @@ const make = Effect.gen(function* () {
     const dirs = [...conversationDirs];
     const rootsKey = dirs.join("\0");
 
-    if (fromMemory && (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0)) {
+    if (
+      fromMemory &&
+      (cache.resolved?.rootsKey === rootsKey || cache.databases.size > 0) &&
+      canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
+    ) {
       const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
         Effect.provideService(Path.Path, path),
       );
@@ -344,7 +354,8 @@ const make = Effect.gen(function* () {
       maxStaleMs > 0 &&
       cache.resolved?.rootsKey === rootsKey &&
       cache.lastScannedAtMs > 0 &&
-      nowMs - cache.lastScannedAtMs <= maxStaleMs
+      nowMs - cache.lastScannedAtMs <= maxStaleMs &&
+      canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
     ) {
       const cachedResult = yield* readAntigravityUsageFromCache(dirs, windowStartMs, cache).pipe(
         Effect.provideService(Path.Path, path),
@@ -360,7 +371,8 @@ const make = Effect.gen(function* () {
           maxStaleMs > 0 &&
           cache.resolved?.rootsKey === rootsKey &&
           cache.lastScannedAtMs > 0 &&
-          insideNowMs - cache.lastScannedAtMs <= maxStaleMs
+          insideNowMs - cache.lastScannedAtMs <= maxStaleMs &&
+          canReadAntigravityUsageFromCache(path, dirs, windowStartMs, retentionCutoffMs, cache)
         ) {
           const cachedResult = yield* readAntigravityUsageFromCache(
             dirs,

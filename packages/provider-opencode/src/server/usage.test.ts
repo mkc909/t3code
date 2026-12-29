@@ -6,6 +6,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
@@ -989,16 +990,32 @@ describe("openCodeUsageReader", () => {
         };
         if (openCodeUsageReader.kind !== "scan") throw new Error("Expected a scan reader");
 
+        const persisted = yield* Deferred.make<void>();
+        const observedFs = FileSystem.make({
+          ...fileSystem,
+          rename: (from, to) =>
+            fileSystem
+              .rename(from, to)
+              .pipe(
+                Effect.ensuring(
+                  to === cachePath
+                    ? Deferred.succeed(persisted, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+                ),
+              ),
+        });
         yield* openCodeUsageReader
           .scan(scanInput)
           .pipe(
+            Effect.provideService(FileSystem.FileSystem, observedFs),
             Effect.provideService(HostProcess.Environment, {}),
             Effect.provideService(HostProcess.HomeDirectory, dir),
           );
         yield* TestClock.adjust(Duration.seconds(59));
         assert.isFalse(yield* fileSystem.exists(cachePath));
         yield* TestClock.adjust(Duration.seconds(1));
-        yield* awaitOpenCodeUsageCachePersisted(stateDir);
+        yield* Deferred.await(persisted);
+        assert.isTrue(yield* fileSystem.exists(cachePath));
         const before = yield* fileSystem.readFileString(cachePath);
         assert.include(before, "msg-old");
         assert.include(before, "msg-new");
@@ -1014,6 +1031,79 @@ describe("openCodeUsageReader", () => {
         const after = yield* fileSystem.readFileString(cachePath);
         assert.notInclude(after, "msg-old");
         assert.include(after, "msg-new");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "returns identical live totals across cache-hit and SQLite exact reads when sinceMs < retentionCutoffMs",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "opencode-p25-" });
+        const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "opencode-p25-state-",
+        });
+        const dbPath = path.join(dir, "opencode.db");
+        const oldMs = 1780000000000;
+        const newMs = 1780100000000;
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+          );
+          const ins = db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)");
+          for (const [id, ts] of [
+            ["msg-p25-old", oldMs],
+            ["msg-p25-new", newMs],
+          ] as const) {
+            ins.run(
+              id,
+              "ses-p25",
+              ts,
+              ts,
+              JSON.stringify({
+                id,
+                sessionID: "ses-p25",
+                role: "assistant",
+                modelID: "claude-sonnet-4",
+                providerID: "anthropic",
+                time: { created: ts },
+                tokens: { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+              }),
+            );
+          }
+        } finally {
+          db.close();
+        }
+        const keysOf = (result: {
+          readonly files: readonly {
+            readonly records: readonly { readonly dedupeKey: string | null }[];
+          }[];
+        }) =>
+          result.files
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey)
+            .sort();
+
+        // Warm unlimited snapshot, then perform two identical exact reads with sinceMs < retentionCutoffMs.
+        const warm = yield* readOpenCodeUsage(dir, 0, 0, { stateDir });
+        assert.deepStrictEqual(keysOf(warm), ["opencode:msg-p25-new", "opencode:msg-p25-old"]);
+
+        const firstExact = yield* readOpenCodeUsage(dir, 0, newMs - 1000, { stateDir });
+        const secondExact = yield* readOpenCodeUsage(dir, 0, newMs - 1000, { stateDir });
+        assert.deepStrictEqual(keysOf(firstExact), [
+          "opencode:msg-p25-new",
+          "opencode:msg-p25-old",
+        ]);
+        assert.deepStrictEqual(keysOf(secondExact), keysOf(firstExact));
+
+        yield* awaitOpenCodeUsageCachePersisted(stateDir);
+        const persisted = yield* fileSystem.readFileString(
+          path.join(stateDir, "usage-opencode-cache-v1.json"),
+        );
+        assert.notInclude(persisted, "msg-p25-old");
+        assert.include(persisted, "msg-p25-new");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

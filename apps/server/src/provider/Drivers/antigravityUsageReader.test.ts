@@ -7,11 +7,13 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Scheduler from "effect/Scheduler";
+import * as Scope from "effect/Scope";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Duration from "effect/Duration";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -847,12 +849,26 @@ describe("readAntigravityUsage", () => {
           environment: { ANTIGRAVITY_DATA_DIR: dataDir },
           configured: true,
         };
+        const baseWritten = yield* Deferred.make<void>();
+        const observedFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            fs
+              .rename(from, to)
+              .pipe(
+                Effect.ensuring(
+                  to === basePath
+                    ? Deferred.succeed(baseWritten, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+                ),
+              ),
+        });
         const serviceLayer = AntigravityUsage.layer.pipe(
           Layer.provide(makeHostLayer(stateDir)),
           Layer.provide(NodeCrypto.layer),
         );
 
-        // First scan writes nothing until 60s elapses, then writes the initial base snapshot.
+        // First scan writes nothing until 60s elapses, then the timer itself writes the base snapshot.
         yield* Effect.gen(function* () {
           const svc = yield* AntigravityUsage.AntigravityUsage;
           yield* svc.scan({
@@ -864,10 +880,13 @@ describe("readAntigravityUsage", () => {
           yield* TestClock.adjust(Duration.seconds(59));
           assert.isFalse(yield* fs.exists(basePath));
           yield* TestClock.adjust(Duration.seconds(1));
-          yield* svc.awaitPersisted;
+          yield* Deferred.await(baseWritten);
           assert.isTrue(yield* fs.exists(basePath));
           assert.isFalse(yield* fs.exists(changesPath));
-        }).pipe(Effect.provide(serviceLayer));
+        }).pipe(
+          Effect.provide(serviceLayer),
+          Effect.provideService(FileSystem.FileSystem, observedFs),
+        );
 
         const baseBefore = yield* fs.readFileString(basePath);
 
@@ -910,6 +929,684 @@ describe("readAntigravityUsage", () => {
             .map((record) => record.dedupeKey)
             .sort();
           assert.deepStrictEqual(keys, ["antigravity:11:a-1", "antigravity:11:b-1"]);
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("flushes a pending 60s debounce once when its scope closes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dataDir = yield* tempDir;
+      const stateDir = yield* tempDir;
+      const dbPath = path.join(dataDir, "scope-flush.db");
+      const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+      const gen = protoBytes(1, [
+        ...protoBytes(4, [...protoNumber(2, 10), ...protoNumber(3, 2), ...protoText(11, "s-1")]),
+        ...protoText(19, "Gemini 3 Pro"),
+        ...protoBytes(9, protoBytes(4, protoNumber(1, 1780000100))),
+      ]);
+      yield* seedDatabase(dbPath, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, new Uint8Array(gen)]);
+        }),
+      );
+      let baseRenames = 0;
+      const observedFs = FileSystem.make({
+        ...fs,
+        rename: (from, to) =>
+          fs.rename(from, to).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (to === basePath) baseRenames += 1;
+              }),
+            ),
+          ),
+      });
+      const hostLayer = Layer.succeed(
+        ProviderHost.ProviderHost,
+        ProviderHost.ProviderHost.of({
+          paths: {
+            cwd: stateDir,
+            baseDir: stateDir,
+            stateDir,
+            providerStatusCacheDir: stateDir,
+            attachmentsDir: stateDir,
+          },
+          settings: {
+            get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+            changes: Stream.empty,
+            subscribe: Effect.succeed(Stream.empty),
+          },
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+          resolveAttachmentPath: () => null,
+          credentials: () => Effect.die("unused"),
+          compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+        }),
+      );
+      const serviceLayer = AntigravityUsage.layer.pipe(
+        Layer.provide(hostLayer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.succeed(FileSystem.FileSystem, observedFs)),
+      );
+      const scope = yield* Scope.make();
+      const context = yield* Layer.buildWithScope(serviceLayer, scope);
+      yield* Effect.gen(function* () {
+        const svc = yield* AntigravityUsage.AntigravityUsage;
+        yield* svc.scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("ag-scope"),
+              config: undefined,
+              environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+              configured: true,
+            },
+          ],
+          unreadInstanceIds: [],
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+        });
+        assert.isFalse(yield* fs.exists(basePath));
+      }).pipe(Effect.provide(context));
+      yield* Scope.close(scope, Exit.void);
+      assert.isTrue(yield* fs.exists(basePath));
+      assert.strictEqual(baseRenames, 1);
+      assert.include(yield* fs.readFileString(basePath), "s-1");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "compaction encodes its captured snapshot and preserves concurrent updates and tombstones",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const stateDir = yield* tempDir;
+        const oldSec = 1780000000;
+        const newSec = 1780100000;
+        const cutoffMs = oldSec * 1000 + 1000;
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 20), ...protoNumber(3, 5), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        const writeDb = (filePath: string, sec: number, id: string) =>
+          seedDatabase(filePath, (db) =>
+            Effect.gen(function* () {
+              yield* createTables(db);
+              yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+                0,
+                new Uint8Array(mkGen(sec, id)),
+              ]);
+            }),
+          );
+        const dbA = path.join(dataDir, "session-a.db");
+        const dbB = path.join(dataDir, "session-b.db");
+        const dbC = path.join(dataDir, "session-c.db");
+        const dbKeep = path.join(dataDir, "session-keep.db");
+        yield* writeDb(dbA, oldSec, "a-1");
+        yield* writeDb(dbB, oldSec, "b-1");
+        yield* writeDb(dbKeep, newSec, "k-1");
+
+        const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+        const changesPath = path.join(stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
+        const writeStarted = yield* Deferred.make<void>();
+        const releaseWrite = yield* Deferred.make<void>();
+        let pauseNextBase = true;
+        const pausedFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            to === basePath && pauseNextBase
+              ? Effect.gen(function* () {
+                  pauseNextBase = false;
+                  yield* Deferred.succeed(writeStarted, undefined);
+                  yield* Deferred.await(releaseWrite);
+                  yield* fs.rename(from, to);
+                })
+              : fs.rename(from, to),
+        });
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: stateDir,
+              baseDir: stateDir,
+              stateDir,
+              providerStatusCacheDir: stateDir,
+              attachmentsDir: stateDir,
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+            compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+          }),
+        );
+        const serviceLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(hostLayer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const instance = {
+          instanceId: ProviderInstanceId.make("ag-compact"),
+          config: undefined,
+          environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+          configured: true,
+        };
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+          });
+          yield* fs.remove(dbA);
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+          });
+          const flushFiber = yield* Effect.forkChild(svc.awaitPersisted);
+          yield* Deferred.await(writeStarted);
+
+          // Mutate live state while base compaction is paused mid-write.
+          yield* writeDb(dbA, newSec, "a-2");
+          yield* writeDb(dbC, newSec, "c-1");
+          yield* fs.remove(dbB);
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+          });
+
+          yield* Deferred.succeed(releaseWrite, undefined);
+          yield* Fiber.join(flushFiber);
+
+          const baseContents = yield* fs.readFileString(basePath);
+          assert.include(baseContents, "k-1");
+          assert.notInclude(baseContents, "a-2");
+          assert.notInclude(baseContents, "c-1");
+
+          yield* svc.awaitPersisted;
+          assert.isTrue(yield* fs.exists(changesPath));
+          const deltaRaw = JSON.parse(yield* fs.readFileString(changesPath)) as {
+            readonly deleted: readonly string[];
+          };
+          assert.isTrue(deltaRaw.deleted.some((key) => key.endsWith("session-b.db")));
+        }).pipe(
+          Effect.provide(serviceLayer),
+          Effect.provideService(FileSystem.FileSystem, pausedFs),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const loaded = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+            fromMemory: true,
+          });
+          const keys = loaded
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey)
+            .sort();
+          assert.deepStrictEqual(keys, [
+            "antigravity:11:a-2",
+            "antigravity:11:c-1",
+            "antigravity:11:k-1",
+          ]);
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "sequential compactions under a fixed TestClock emit distinct UUID baseIds and ignore stale journals",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const stateDir = yield* tempDir;
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 15), ...protoNumber(3, 3), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        const writeDb = (name: string, id: string) =>
+          seedDatabase(path.join(dataDir, name), (db) =>
+            Effect.gen(function* () {
+              yield* createTables(db);
+              yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+                0,
+                new Uint8Array(mkGen(1780000100, id)),
+              ]);
+            }),
+          );
+        yield* writeDb("s-0.db", "id-0");
+        const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+        const changesPath = path.join(stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: stateDir,
+              baseDir: stateDir,
+              stateDir,
+              providerStatusCacheDir: stateDir,
+              attachmentsDir: stateDir,
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+            compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+          }),
+        );
+        const serviceLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(hostLayer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const instance = {
+          instanceId: ProviderInstanceId.make("ag-uuid"),
+          config: undefined,
+          environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+          configured: true,
+        };
+        const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        let baseId1 = "";
+        let baseId2 = "";
+        let staleJournal = "";
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+          });
+          yield* svc.awaitPersisted;
+          const doc1 = JSON.parse(yield* fs.readFileString(basePath)) as {
+            readonly baseId: string;
+            readonly databases: Record<string, unknown>;
+          };
+          baseId1 = doc1.baseId;
+          assert.match(baseId1, uuidPattern);
+          staleJournal = encodeAntigravityUsageCacheChanges(
+            makeAntigravityUsageCache(),
+            baseId1,
+            new Set(),
+            new Set(Object.keys(doc1.databases)),
+          );
+
+          // Add 9 DBs to exceed DELTA_MIN_COMPACTION_ENTRIES (8) and force a second compaction.
+          for (let i = 1; i <= 9; i += 1) {
+            yield* writeDb(`s-${i}.db`, `id-${i}`);
+          }
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+          });
+          yield* svc.awaitPersisted;
+          const doc2 = JSON.parse(yield* fs.readFileString(basePath)) as {
+            readonly baseId: string;
+          };
+          baseId2 = doc2.baseId;
+          assert.match(baseId2, uuidPattern);
+          assert.notStrictEqual(baseId2, baseId1);
+        }).pipe(Effect.provide(serviceLayer));
+
+        // Write the stale journal targeting baseId1 and confirm restart ignores it.
+        yield* fs.writeFileString(changesPath, staleJournal);
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const loaded = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            fromMemory: true,
+          });
+          const keys = loaded
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey);
+          assert.include(keys, "antigravity:11:id-0");
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "restores live Antigravity history when widening retention in memory and across restart",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const stateDir = yield* tempDir;
+        const oldSec = 1780000000;
+        const newSec = 1780100000;
+        const cutoffMs = newSec * 1000 - 1000;
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 20), ...protoNumber(3, 5), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        yield* seedDatabase(path.join(dataDir, "live-widen.db"), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(mkGen(oldSec, "old-live")),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              1,
+              new Uint8Array(mkGen(newSec, "new-live")),
+            ]);
+          }),
+        );
+        const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: stateDir,
+              baseDir: stateDir,
+              stateDir,
+              providerStatusCacheDir: stateDir,
+              attachmentsDir: stateDir,
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+            compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+          }),
+        );
+        const serviceLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(hostLayer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const instance = {
+          instanceId: ProviderInstanceId.make("ag-widen"),
+          config: undefined,
+          environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+          configured: true,
+        };
+        const keysOf = (
+          scans: readonly {
+            readonly files:
+              | readonly { readonly records: readonly { readonly dedupeKey: string | null }[] }[]
+              | null;
+          }[],
+        ) =>
+          scans
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey)
+            .sort();
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const pruned = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+          });
+          assert.deepStrictEqual(keysOf(pruned), ["antigravity:11:new-live"]);
+
+          const widenedStale = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            maxStaleMs: 60_000,
+          });
+          assert.deepStrictEqual(keysOf(widenedStale), [
+            "antigravity:11:new-live",
+            "antigravity:11:old-live",
+          ]);
+
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+          });
+          const widenedMemory = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            fromMemory: true,
+          });
+          assert.deepStrictEqual(keysOf(widenedMemory), [
+            "antigravity:11:new-live",
+            "antigravity:11:old-live",
+          ]);
+
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: cutoffMs,
+          });
+          yield* svc.awaitPersisted;
+          const saved = JSON.parse(yield* fs.readFileString(basePath)) as {
+            readonly databases: Record<string, { readonly s?: number }>;
+          };
+          const [entry] = Object.values(saved.databases);
+          assert.strictEqual(entry?.s, cutoffMs);
+        }).pipe(Effect.provide(serviceLayer));
+
+        // Across restart, cold fromMemory sees coveredSinceMs > 0 and falls through to disk.
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const loaded = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            fromMemory: true,
+          });
+          assert.deepStrictEqual(keysOf(loaded), [
+            "antigravity:11:new-live",
+            "antigravity:11:old-live",
+          ]);
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "invalidates resolved cache and omits expired retained rows when tightening retention",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        const file = path.join(dir, "retained-tighten.db");
+        const oldSec = 1780000000;
+        const newSec = 1780100000;
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 20), ...protoNumber(3, 5), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        yield* seedDatabase(file, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(mkGen(oldSec, "ret-old")),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              1,
+              new Uint8Array(mkGen(newSec, "ret-new")),
+            ]);
+          }),
+        );
+        const cache = makeAntigravityUsageCache();
+        yield* readAntigravityUsage(dir, 0, cache, 0);
+        yield* fs.remove(file);
+        const beforeTighten = yield* readAntigravityUsage(dir, 0, cache, 0);
+        assert.deepStrictEqual(
+          records(beforeTighten)
+            .map((r) => r.dedupeKey)
+            .sort(),
+          ["antigravity:11:ret-new", "antigravity:11:ret-old"],
+        );
+        const afterTighten = yield* readAntigravityUsage(dir, 0, cache, newSec * 1000 - 1000);
+        assert.deepStrictEqual(
+          records(afterTighten).map((r) => r.dedupeKey),
+          ["antigravity:11:ret-new"],
+        );
+        assert.strictEqual(cache.resolved?.oldestRecordTimestampMs, newSec * 1000);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects corrupt .changes journals atomically without partially applying tombstones",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDir = yield* tempDir;
+        const stateDir = yield* tempDir;
+        const mkGen = (sec: number, id: string) =>
+          protoBytes(1, [
+            ...protoBytes(4, [...protoNumber(2, 10), ...protoNumber(3, 2), ...protoText(11, id)]),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, sec))),
+          ]);
+        yield* seedDatabase(path.join(dataDir, "base.db"), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(mkGen(1780000100, "base-1")),
+            ]);
+          }),
+        );
+        const basePath = path.join(stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+        const changesPath = path.join(stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            paths: {
+              cwd: stateDir,
+              baseDir: stateDir,
+              stateDir,
+              providerStatusCacheDir: stateDir,
+              attachmentsDir: stateDir,
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(true),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+            compatibility: { minVersion: () => undefined, isSupported: () => true } as never,
+          }),
+        );
+        const serviceLayer = AntigravityUsage.layer.pipe(
+          Layer.provide(hostLayer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const instance = {
+          instanceId: ProviderInstanceId.make("ag-corrupt"),
+          config: undefined,
+          environment: { ANTIGRAVITY_DATA_DIR: dataDir },
+          configured: true,
+        };
+
+        let baseId = "";
+        let baseKey = "";
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+          });
+          yield* svc.awaitPersisted;
+          const doc = JSON.parse(yield* fs.readFileString(basePath)) as {
+            readonly baseId: string;
+            readonly databases: Record<string, unknown>;
+          };
+          baseId = doc.baseId;
+          baseKey = Object.keys(doc.databases)[0]!;
+        }).pipe(Effect.provide(serviceLayer));
+
+        const corruptInvalidEntry = {
+          version: 3,
+          baseId,
+          strings: [],
+          databases: { "bad.db": { f: "fp", m: [], c: "not-an-array" } },
+          deleted: [baseKey],
+        };
+        assert.isNull(decodeAntigravityUsageCacheChanges(corruptInvalidEntry, baseId));
+        assert.isNull(
+          decodeAntigravityUsageCacheChanges(
+            {
+              version: 3,
+              baseId,
+              strings: [],
+              databases: { "bad-s.db": { f: "fp", s: -5, n: true } },
+              deleted: [baseKey],
+            },
+            baseId,
+          ),
+        );
+
+        yield* fs.writeFileString(changesPath, JSON.stringify(corruptInvalidEntry));
+        yield* Effect.gen(function* () {
+          const svc = yield* AntigravityUsage.AntigravityUsage;
+          const loaded = yield* svc.scan({
+            instances: [instance],
+            unreadInstanceIds: [],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            fromMemory: true,
+          });
+          const keys = loaded
+            .flatMap((source) => source.files ?? [])
+            .flatMap((file) => file.records)
+            .map((record) => record.dedupeKey);
+          assert.deepStrictEqual(keys, ["antigravity:11:base-1"]);
         }).pipe(Effect.provide(serviceLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
