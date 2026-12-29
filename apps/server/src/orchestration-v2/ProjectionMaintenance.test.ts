@@ -2235,3 +2235,253 @@ it.effect.each(["recent-update", "live-fork", "rolled-back-compaction", "live-ro
       assert.include(yield* itemIds(threadId), candidateId);
     }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "step node deletion avoids full-thread parent scans and preserves concurrent or multi-page children",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:node-plan-race");
+      const compactionRunId = RunId.make("run:node-plan-compaction");
+      const oldRunId = RunId.make("run:node-plan-old");
+      const rootOld = NodeId.make("node:plan-root-old");
+      const rootCompaction = NodeId.make("node:plan-root-compaction");
+      const orphanNode = NodeId.make("node:plan-orphan");
+      const multiPageParent = NodeId.make("node:plan-multipage-parent");
+      const raceParent = NodeId.make("node:plan-race-parent");
+      const lateChild = NodeId.make("node:plan-late-child");
+      const tailNode = NodeId.make("node:plan-tail-recycle");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent("event:plan:thread", makeFixtureThread(threadId, now)),
+        runEvent(
+          "event:plan:old-run",
+          "run.created",
+          makeRun(threadId, oldRunId, now, { ordinal: 1 }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:root-old",
+          makeNode(threadId, rootOld, now, {
+            runId: oldRunId,
+            kind: "root_turn",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:orphan-node",
+          makeNode(threadId, orphanNode, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:orphan-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-orphan-item"), now, {
+            runId: oldRunId,
+            nodeId: orphanNode,
+            ordinal: 1,
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:mp-parent",
+          makeNode(threadId, multiPageParent, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:mp-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-mp-item"), now, {
+            runId: oldRunId,
+            nodeId: multiPageParent,
+            ordinal: 2,
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:race-parent",
+          makeNode(threadId, raceParent, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:race-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-race-item"), now, {
+            runId: oldRunId,
+            nodeId: raceParent,
+            ordinal: 3,
+          }),
+        ),
+      ];
+      // Add > 200 filler nodes (mixing run_id IS NULL and run_id IS NOT NULL) before the page-2 child.
+      for (let i = 0; i < 210; i += 1) {
+        events.push(
+          nodeUpdatedEvent(
+            `event:plan:filler:${i}`,
+            makeNode(
+              threadId,
+              NodeId.make(`node:plan-filler-${i.toString().padStart(3, "0")}`),
+              now,
+              {
+                ...(i < 10 ? {} : { runId: oldRunId }),
+                parentNodeId: rootOld,
+                rootNodeId: rootOld,
+                kind: "assistant_message",
+                status: "completed",
+              },
+            ),
+          ),
+        );
+      }
+      events.push(
+        nodeUpdatedEvent(
+          "event:plan:mp-child",
+          makeNode(threadId, NodeId.make("node:plan-mp-child"), now, {
+            runId: oldRunId,
+            parentNodeId: multiPageParent,
+            rootNodeId: rootOld,
+            kind: "assistant_message",
+            status: "completed",
+          }),
+        ),
+        runEvent(
+          "event:plan:comp-run",
+          "run.created",
+          makeRun(threadId, compactionRunId, now, { ordinal: 2 }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:root-comp",
+          makeNode(threadId, rootCompaction, now, {
+            runId: compactionRunId,
+            kind: "root_turn",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent("event:plan:compaction", {
+          ...makeDynamicToolItem(threadId, TurnItemId.make("plan-compaction"), now, {
+            runId: compactionRunId,
+            nodeId: rootCompaction,
+            ordinal: 10,
+          }),
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as unknown as OrchestrationV2TurnItem),
+        nodeUpdatedEvent(
+          "event:plan:tail-recycle",
+          makeNode(threadId, tailNode, now, {
+            runId: compactionRunId,
+            parentNodeId: rootCompaction,
+            rootNodeId: rootCompaction,
+            kind: "assistant_message",
+            status: "completed",
+          }),
+        ),
+      );
+      yield* ingest(events);
+      const [initialMax] = yield* sql<{ readonly max_rowid: number }>`
+        SELECT MAX(rowid) AS max_rowid FROM orchestration_v2_projection_nodes
+      `;
+      const prePassMaxRowId = initialMax?.max_rowid ?? 0;
+      yield* TestClock.adjust("8 days");
+
+      const deleteQueries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      let sawNodeSnapshot = false;
+      const capture: Statement.Transformer = (statement) => {
+        const [query, params] = statement.compile();
+        if (query.includes("COALESCE(MAX(rowid), 0)")) {
+          sawNodeSnapshot = true;
+        }
+        if (
+          query.includes("DELETE FROM orchestration_v2_projection_nodes") &&
+          query.includes("NOT EXISTS")
+        ) {
+          deleteQueries.push([query, params]);
+        }
+        return Effect.succeed(statement);
+      };
+
+      let insertedLateChild = false;
+      const betweenPages = Effect.gen(function* () {
+        if (!insertedLateChild && sawNodeSnapshot && deleteQueries.length === 0) {
+          insertedLateChild = true;
+          // Delete the highest-rowid node so SQLite recycles a rowid <= prePassMaxRowId.
+          yield* sql`
+            DELETE FROM orchestration_v2_projection_nodes WHERE node_id = ${tailNode}
+          `;
+          yield* eventSink.write({
+            events: [
+              nodeUpdatedEvent(
+                "event:plan:late-child",
+                makeNode(threadId, lateChild, now, {
+                  runId: oldRunId,
+                  parentNodeId: raceParent,
+                  rootNodeId: rootOld,
+                  kind: "assistant_message",
+                  status: "completed",
+                }),
+              ),
+            ],
+          });
+        }
+      }).pipe(Effect.orDie);
+
+      yield* maintenance
+        .pruneSteps({ betweenPages, includeActiveThreads: true })
+        .pipe(Effect.provideService(Statement.CurrentTransformer, capture));
+
+      assert.isTrue(sawNodeSnapshot);
+      assert.isTrue(insertedLateChild);
+      const [lateRow] = yield* sql<{ readonly row_id: number }>`
+        SELECT rowid AS row_id FROM orchestration_v2_projection_nodes WHERE node_id = ${lateChild}
+      `;
+      assert.isDefined(lateRow);
+      assert.isAtMost(lateRow.row_id, prePassMaxRowId);
+      assert.isAbove(deleteQueries.length, 0);
+      for (const [query, params] of deleteQueries) {
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${query}`,
+          params,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_nodes_thread_run_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_node_ordinal_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_subagents_parent_node_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) => detail.includes("idx_orchestration_events_agent_stream_sequence")),
+          plan.join(" | "),
+        );
+      }
+
+      const survivingNodes = (yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE node_id IN (${orphanNode}, ${multiPageParent}, ${raceParent}, ${lateChild})
+        ORDER BY node_id
+      `).map((row) => row.node_id);
+      assert.deepStrictEqual(survivingNodes, [lateChild, multiPageParent, raceParent]);
+    }).pipe(Effect.provide(layerTest)),
+);

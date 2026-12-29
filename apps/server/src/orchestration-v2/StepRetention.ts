@@ -107,33 +107,168 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
   const cleanupDeletedItems = Effect.fnUntraced(function* (
     threadId: string,
     rows: ReadonlyArray<{ readonly id: string; readonly node_id: string | null }>,
+    candidateNodeIds: Set<string>,
   ) {
     yield* sql`
       DELETE FROM orchestration_v2_turn_item_positions
       WHERE thread_id = ${threadId}
         AND turn_item_id IN ${sql.in(rows.map((row) => row.id))}
     `;
-    const nodeIds = rows.flatMap((row) => row.node_id ?? []);
-    if (nodeIds.length === 0) return;
-    yield* sql`
-      DELETE FROM orchestration_v2_projection_nodes
-      WHERE node_id IN ${sql.in(nodeIds)}
-        AND kind IN ('tool_call', 'reasoning')
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items AS other
-          WHERE other.node_id = orchestration_v2_projection_nodes.node_id
-        )
-        -- Nodes stay within their thread; this uses thread_run_idx since parent_idx was dropped in 136.
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_nodes AS child
-          WHERE child.thread_id = orchestration_v2_projection_nodes.thread_id
-            AND child.parent_node_id = orchestration_v2_projection_nodes.node_id
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
-          WHERE subagent.parent_node_id = orchestration_v2_projection_nodes.node_id
-        )
-    `;
+    for (const row of rows) {
+      if (row.node_id !== null) candidateNodeIds.add(row.node_id);
+    }
+  });
+
+  // Migration 136 dropped nodes_parent_idx, so check child parent_node_id references via a paced
+  // reader pass up to maxNodeRowId, then guard deletes with both tail-rowid and event-seq watermarks.
+  const deleteOrphanedStepNodes = Effect.fnUntraced(function* (
+    threadId: string,
+    candidateNodeIds: Set<string>,
+    betweenPages: Effect.Effect<void>,
+  ) {
+    if (candidateNodeIds.size === 0) return;
+    const [eventHead] = yield* sql<{ readonly max_seq: number }>`
+      SELECT COALESCE(MAX(sequence), 0) AS max_seq
+      FROM orchestration_events
+        INDEXED BY idx_orchestration_events_agent_stream_sequence
+      WHERE application_event_version = 2
+        AND aggregate_kind = 'thread'
+        AND stream_id = ${threadId}
+    `.pipe(NodeSqliteClient.readOnly);
+    const maxThreadEventSeq = eventHead?.max_seq ?? 0;
+    const [head] = yield* sql<{ readonly max_rowid: number }>`
+      SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM orchestration_v2_projection_nodes
+    `.pipe(NodeSqliteClient.readOnly);
+    const maxNodeRowId = head?.max_rowid ?? 0;
+    if (maxNodeRowId === 0) {
+      candidateNodeIds.clear();
+      return;
+    }
+
+    for (let nullCursor = 0; candidateNodeIds.size > 0;) {
+      const page = yield* sql<{
+        readonly row_id: number;
+        readonly parent_node_id: string | null;
+      }>`
+        SELECT rowid AS row_id, parent_node_id
+        FROM orchestration_v2_projection_nodes
+          INDEXED BY orchestration_v2_projection_nodes_thread_run_idx
+        WHERE thread_id = ${threadId}
+          AND run_id IS NULL
+          AND rowid > ${nullCursor}
+          AND rowid <= ${maxNodeRowId}
+        ORDER BY rowid ASC
+        LIMIT ${NODE_PAGE_SIZE}
+      `.pipe(NodeSqliteClient.readOnly);
+      for (const row of page) {
+        if (row.parent_node_id !== null) candidateNodeIds.delete(row.parent_node_id);
+      }
+      yield* Effect.yieldNow;
+      yield* betweenPages;
+      const last = page.at(-1);
+      if (last === undefined || page.length < NODE_PAGE_SIZE) break;
+      nullCursor = last.row_id;
+    }
+
+    let lastRunId: string | undefined;
+    let lastRowId = 0;
+    while (candidateNodeIds.size > 0) {
+      const page =
+        lastRunId === undefined
+          ? yield* sql<{
+              readonly row_id: number;
+              readonly run_id: string;
+              readonly parent_node_id: string | null;
+            }>`
+              SELECT rowid AS row_id, run_id, parent_node_id
+              FROM orchestration_v2_projection_nodes
+                INDEXED BY orchestration_v2_projection_nodes_thread_run_idx
+              WHERE thread_id = ${threadId}
+                AND run_id IS NOT NULL
+                AND rowid <= ${maxNodeRowId}
+              ORDER BY run_id ASC, rowid ASC
+              LIMIT ${NODE_PAGE_SIZE}
+            `.pipe(NodeSqliteClient.readOnly)
+          : yield* sql<{
+              readonly row_id: number;
+              readonly run_id: string;
+              readonly parent_node_id: string | null;
+            }>`
+              SELECT rowid AS row_id, run_id, parent_node_id
+              FROM orchestration_v2_projection_nodes
+                INDEXED BY orchestration_v2_projection_nodes_thread_run_idx
+              WHERE thread_id = ${threadId}
+                AND run_id IS NOT NULL
+                AND (run_id, rowid) > (${lastRunId}, ${lastRowId})
+                AND rowid <= ${maxNodeRowId}
+              ORDER BY run_id ASC, rowid ASC
+              LIMIT ${NODE_PAGE_SIZE}
+            `.pipe(NodeSqliteClient.readOnly);
+      for (const row of page) {
+        if (row.parent_node_id !== null) candidateNodeIds.delete(row.parent_node_id);
+      }
+      yield* Effect.yieldNow;
+      yield* betweenPages;
+      const last = page.at(-1);
+      if (last === undefined || page.length < NODE_PAGE_SIZE) break;
+      lastRunId = last.run_id;
+      lastRowId = last.row_id;
+    }
+
+    if (candidateNodeIds.size === 0) return;
+    const allCandidates = [...candidateNodeIds];
+    const orderedCandidates: Array<{ readonly row_id: number; readonly node_id: string }> = [];
+    for (let offset = 0; offset < allCandidates.length; offset += NODE_PAGE_SIZE) {
+      const slice = allCandidates.slice(offset, offset + NODE_PAGE_SIZE);
+      const rows = yield* sql<{ readonly row_id: number; readonly node_id: string }>`
+        SELECT rowid AS row_id, node_id
+        FROM orchestration_v2_projection_nodes
+        WHERE thread_id = ${threadId}
+          AND node_id IN ${sql.in(slice)}
+          AND kind IN ('tool_call', 'reasoning')
+          AND rowid <= ${maxNodeRowId}
+      `.pipe(NodeSqliteClient.readOnly);
+      orderedCandidates.push(...rows);
+      yield* Effect.yieldNow;
+    }
+    orderedCandidates.sort((a, b) => a.row_id - b.row_id);
+
+    for (let offset = 0; offset < orderedCandidates.length; offset += STEP_BATCH_SIZE) {
+      const batch = orderedCandidates.slice(offset, offset + STEP_BATCH_SIZE).map((r) => r.node_id);
+      yield* sql`
+        DELETE FROM orchestration_v2_projection_nodes
+        WHERE thread_id = ${threadId}
+          AND node_id IN ${sql.in(batch)}
+          AND kind IN ('tool_call', 'reasoning')
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items AS other
+              INDEXED BY orchestration_v2_projection_turn_items_node_ordinal_idx
+            WHERE other.node_id = orchestration_v2_projection_nodes.node_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+              INDEXED BY orchestration_v2_projection_subagents_parent_node_idx
+            WHERE subagent.parent_node_id = orchestration_v2_projection_nodes.node_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_nodes AS newer
+            WHERE newer.rowid > ${maxNodeRowId}
+              AND newer.parent_node_id = orchestration_v2_projection_nodes.node_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_events AS ev
+              INDEXED BY idx_orchestration_events_agent_stream_sequence
+            WHERE ev.application_event_version = 2
+              AND ev.aggregate_kind = 'thread'
+              AND ev.stream_id = orchestration_v2_projection_nodes.thread_id
+              AND ev.sequence > ${maxThreadEventSeq}
+              AND ev.event_type = 'node.updated'
+              AND json_extract(ev.payload_json, '$.parentNodeId') = orchestration_v2_projection_nodes.node_id
+          )
+      `;
+      yield* Effect.yieldNow;
+      if (offset + STEP_BATCH_SIZE < orderedCandidates.length) yield* betweenPages;
+    }
   });
 
   const deleteIdleSteps = Effect.fnUntraced(function* (
@@ -165,6 +300,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       yield* betweenPages;
       for (const thread of threads) {
         if (thread.idle !== 1) continue;
+        const candidateNodeIds = new Set<string>();
         for (;;) {
           const removed = yield* sql.withTransaction(
             Effect.gen(function* () {
@@ -186,7 +322,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                 RETURNING turn_item_id AS id, node_id
               `;
               if (rows.length === 0) return 0;
-              yield* cleanupDeletedItems(thread.thread_id, rows);
+              yield* cleanupDeletedItems(thread.thread_id, rows, candidateNodeIds);
               return rows.length;
             }),
           );
@@ -195,6 +331,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
           yield* betweenPages;
           if (removed < STEP_BATCH_SIZE) break;
         }
+        yield* deleteOrphanedStepNodes(thread.thread_id, candidateNodeIds, betweenPages);
       }
       const last = threads.at(-1);
       if (last === undefined || threads.length < THREAD_PAGE_SIZE) return deleted;
@@ -225,6 +362,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
     eligible: typeof unread,
     maxOrdinal: number | null,
     betweenPages: Effect.Effect<void>,
+    candidateNodeIds: Set<string>,
   ) {
     const upperBound = maxOrdinal === null ? sql`` : sql`AND item.ordinal < ${maxOrdinal}`;
     let deleted = 0;
@@ -268,7 +406,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
               RETURNING turn_item_id AS id, node_id
             `;
             if (deletedRows.length === 0) return 0;
-            yield* cleanupDeletedItems(threadId, deletedRows);
+            yield* cleanupDeletedItems(threadId, deletedRows, candidateNodeIds);
             return deletedRows.length;
           }),
         );
@@ -350,6 +488,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       yield* betweenPages;
 
       for (const thread of threads) {
+        const candidateNodeIds = new Set<string>();
         if (thread.retain_from_ordinal !== null) {
           const retainFromOrdinal = thread.retain_from_ordinal;
           const standingEligible = sql`
@@ -369,6 +508,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             standingEligible,
             null,
             betweenPages,
+            candidateNodeIds,
           );
         }
 
@@ -378,8 +518,11 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             compactedEligible,
             thread.max_compaction_ordinal,
             betweenPages,
+            candidateNodeIds,
           );
         }
+
+        yield* deleteOrphanedStepNodes(thread.thread_id, candidateNodeIds, betweenPages);
       }
 
       const last = threads.at(-1);
