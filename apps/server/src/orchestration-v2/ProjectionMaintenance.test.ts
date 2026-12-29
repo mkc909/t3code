@@ -2396,11 +2396,11 @@ it.effect(
       yield* TestClock.adjust("8 days");
 
       const deleteQueries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
-      let sawNodeSnapshot = false;
+      let nonNullScanPages = 0;
       const capture: Statement.Transformer = (statement) => {
         const [query, params] = statement.compile();
-        if (query.includes("COALESCE(MAX(rowid), 0)")) {
-          sawNodeSnapshot = true;
+        if (query.includes("AND run_id IS NOT NULL")) {
+          nonNullScanPages += 1;
         }
         if (
           query.includes("DELETE FROM orchestration_v2_projection_nodes") &&
@@ -2413,7 +2413,8 @@ it.effect(
 
       let insertedLateChild = false;
       const betweenPages = Effect.gen(function* () {
-        if (!insertedLateChild && sawNodeSnapshot && deleteQueries.length === 0) {
+        // Trigger after page 2 of the non-null run scan finishes so both reader passes complete first.
+        if (!insertedLateChild && nonNullScanPages >= 2 && deleteQueries.length === 0) {
           insertedLateChild = true;
           // Delete the highest-rowid node so SQLite recycles a rowid <= prePassMaxRowId.
           yield* sql`
@@ -2440,7 +2441,7 @@ it.effect(
         .pruneSteps({ betweenPages, includeActiveThreads: true })
         .pipe(Effect.provideService(Statement.CurrentTransformer, capture));
 
-      assert.isTrue(sawNodeSnapshot);
+      assert.isAtLeast(nonNullScanPages, 2);
       assert.isTrue(insertedLateChild);
       const [lateRow] = yield* sql<{ readonly row_id: number }>`
         SELECT rowid AS row_id FROM orchestration_v2_projection_nodes WHERE node_id = ${lateChild}
@@ -2448,6 +2449,10 @@ it.effect(
       assert.isDefined(lateRow);
       assert.isAtMost(lateRow.row_id, prePassMaxRowId);
       assert.isAbove(deleteQueries.length, 0);
+      const deletedBatchParams = deleteQueries.flatMap(([, params]) => params);
+      assert.include(deletedBatchParams, raceParent);
+      assert.include(deletedBatchParams, orphanNode);
+      assert.notInclude(deletedBatchParams, multiPageParent);
       for (const [query, params] of deleteQueries) {
         const plan = (yield* sql.unsafe<{ readonly detail: string }>(
           `EXPLAIN QUERY PLAN ${query}`,
