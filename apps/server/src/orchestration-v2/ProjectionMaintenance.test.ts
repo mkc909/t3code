@@ -40,6 +40,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as StepRetention from "./StepRetention.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
   makeDynamicToolItem,
@@ -468,6 +469,10 @@ const ingest = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
 
 const pruneSteps = Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2, (maintenance) =>
   maintenance.pruneSteps(),
+);
+const pruneActiveSteps = Effect.flatMap(
+  ProjectionMaintenance.ProjectionMaintenanceV2,
+  (maintenance) => maintenance.pruneSteps({ includeActiveThreads: true }),
 );
 
 const itemIds = (threadId: ThreadId) =>
@@ -1744,7 +1749,9 @@ it.effect(
       ]);
 
       yield* TestClock.adjust("2 days");
-      const first = yield* pruneSteps;
+      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.include(yield* itemIds(ThreadId.make("thread:standing")), "standing/old-tool");
+      const first = yield* pruneActiveSteps;
       assert.equal(first.deletedStepCount, 3);
 
       const standingItems = yield* itemIds(ThreadId.make("thread:standing"));
@@ -1795,7 +1802,7 @@ it.effect(
         assert.include(ids, `${prefix}/old-shared`);
       }
 
-      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 0);
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1948,7 +1955,9 @@ it.effect(
       assert.equal(at48h.deletedStepCount, 0);
 
       yield* TestClock.adjust("5 days");
-      const at7d = yield* pruneSteps;
+      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.include(yield* itemIds(threadId), "c7d/terminal-cmd");
+      const at7d = yield* pruneActiveSteps;
       assert.equal(at7d.deletedStepCount, 2);
 
       const ids = yield* itemIds(threadId);
@@ -1976,6 +1985,253 @@ it.effect(
       );
 
       assert.include(yield* itemIds(liveRootThreadId), "c7d-root/null-step");
-      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "surviving child node and subagent preserve their parent node when its step ages out",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:p23-parents");
+      const run1 = RunId.make("run:p23:1");
+      const childParent = NodeId.make("node:p23:child-parent");
+      const subagentParent = NodeId.make("node:p23:subagent-parent");
+      const unrefNode = NodeId.make("node:p23:unref");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent("event:p23:thread", makeFixtureThread(threadId, now)),
+      ];
+      for (let ordinal = 1; ordinal <= 55; ordinal++) {
+        events.push(
+          runEvent(
+            `event:p23:run:${ordinal}`,
+            "run.created",
+            makeRun(threadId, RunId.make(`run:p23:${ordinal}`), now, {
+              ordinal,
+              status: ordinal === 55 ? "running" : "completed",
+            }),
+          ),
+        );
+      }
+      events.push(
+        nodeUpdatedEvent(
+          "event:p23:node:child-parent",
+          makeNode(threadId, childParent, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:child",
+          makeNode(threadId, NodeId.make("node:p23:child"), now, {
+            runId: run1,
+            parentNodeId: childParent,
+            kind: "root_turn",
+            status: "running",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:subagent-parent",
+          makeNode(threadId, subagentParent, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:unref",
+          makeNode(threadId, unrefNode, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:child-parent",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/child-parent"), now, {
+            runId: run1,
+            nodeId: childParent,
+            ordinal: 1,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:subagent-parent",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/subagent-parent"), now, {
+            runId: run1,
+            nodeId: subagentParent,
+            ordinal: 2,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:unref",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/unref"), now, {
+            runId: run1,
+            nodeId: unrefNode,
+            ordinal: 3,
+          }),
+        ),
+      );
+      yield* ingest(events);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, run_id, parent_node_id, provider, origin, status,
+          updated_at, payload_json
+        ) VALUES (
+          'subagent:p23:surviving', ${threadId}, ${run1}, ${subagentParent},
+          'codex', 'spawn', 'completed', ${DateTime.formatIso(now)}, '{}'
+        )
+      `;
+
+      yield* TestClock.adjust("2 days");
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 3);
+
+      const remainingNodes = yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE thread_id = ${threadId}
+          AND node_id IN (${childParent}, ${subagentParent}, ${unrefNode})
+        ORDER BY node_id
+      `;
+      assert.deepEqual(
+        remainingNodes.map((row) => row.node_id),
+        [childParent, subagentParent],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["recent-update", "live-fork", "rolled-back-compaction", "live-root-turn"] as const)(
+  "preserves active step candidate when %s occurs between reader discovery and write",
+  (mutation) =>
+    Effect.gen(function* () {
+      const start = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(`thread:p31:${mutation}`);
+      const candidateId = TurnItemId.make(`p31/${mutation}/candidate`);
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent(`event:p31:${mutation}:thread`, makeFixtureThread(threadId, start)),
+      ];
+
+      if (mutation === "recent-update" || mutation === "live-fork") {
+        for (let ordinal = 1; ordinal <= 55; ordinal++) {
+          events.push(
+            runEvent(
+              `event:p31:${mutation}:run:${ordinal}`,
+              "run.created",
+              makeRun(threadId, RunId.make(`run:p31:${mutation}:${ordinal}`), start, {
+                ordinal,
+                status: ordinal === 55 ? "running" : "completed",
+              }),
+            ),
+          );
+        }
+        events.push(
+          turnItemUpdatedEvent(
+            `event:p31:${mutation}:candidate`,
+            makeDynamicToolItem(threadId, candidateId, start, {
+              runId: RunId.make(`run:p31:${mutation}:1`),
+              ordinal: 1,
+            }),
+          ),
+        );
+      } else {
+        const runId =
+          mutation === "rolled-back-compaction" ? RunId.make(`run:p31:${mutation}:1`) : null;
+        if (runId !== null) {
+          events.push(
+            runEvent(
+              `event:p31:${mutation}:run:1`,
+              "run.created",
+              makeRun(threadId, runId, start, { ordinal: 1, status: "completed" }),
+            ),
+          );
+        }
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...compactionBase
+        } = makeDynamicToolItem(threadId, TurnItemId.make(`p31/${mutation}/compaction`), start, {
+          runId,
+          ordinal: 2,
+        });
+        events.push(
+          turnItemUpdatedEvent(
+            `event:p31:${mutation}:candidate`,
+            makeDynamicToolItem(threadId, candidateId, start, { runId, ordinal: 1 }),
+          ),
+          turnItemUpdatedEvent(`event:p31:${mutation}:compaction`, {
+            ...compactionBase,
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+        );
+      }
+
+      yield* ingest(events);
+      yield* TestClock.adjust(
+        mutation === "recent-update" || mutation === "live-fork" ? "2 days" : "7 days",
+      );
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+
+      let pageCalls = 0;
+      const betweenPages = Effect.gen(function* () {
+        pageCalls += 1;
+        // Call 1 runs after the outer thread query; call 2 runs after the reader page query,
+        // directly before the write transaction.
+        if (pageCalls !== 2) return;
+        if (mutation === "recent-update") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET updated_at = ${nowIso}
+            WHERE turn_item_id = ${candidateId}
+          `;
+        } else if (mutation === "live-fork") {
+          yield* eventSink.write({
+            events: [
+              threadCreatedEvent(
+                `event:p31:${mutation}:fork`,
+                makeFixtureThread(ThreadId.make(`thread:p31:${mutation}:fork`), now, {
+                  forkedFrom: {
+                    type: "run",
+                    threadId,
+                    runId: RunId.make(`run:p31:${mutation}:1`),
+                  },
+                }),
+              ),
+            ],
+          });
+        } else if (mutation === "rolled-back-compaction") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_runs
+            SET status = 'rolled_back'
+            WHERE run_id = ${`run:p31:${mutation}:1`}
+          `;
+        } else {
+          yield* eventSink.write({
+            events: [
+              nodeUpdatedEvent(
+                `event:p31:${mutation}:live-root`,
+                makeNode(threadId, NodeId.make(`node:p31:${mutation}:live-root`), now, {
+                  kind: "root_turn",
+                  status: "running",
+                }),
+              ),
+            ],
+          });
+        }
+      }).pipe(Effect.orDie);
+
+      const deleted = yield* StepRetention.makeStepRetention(sql).deleteActiveThreadSteps(
+        now,
+        betweenPages,
+      );
+      assert.isAtLeast(pageCalls, 2);
+      assert.equal(deleted, 0);
+      assert.include(yield* itemIds(threadId), candidateId);
     }).pipe(Effect.provide(layerTest)),
 );

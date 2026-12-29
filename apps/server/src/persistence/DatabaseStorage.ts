@@ -4,6 +4,7 @@ import {
   type DatabaseStorageStatus,
 } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -143,14 +144,31 @@ const make = Effect.gen(function* () {
     Effect.map((wal) => Number(wal.size) > WAL_SIZE_LIMIT_BYTES),
     Effect.orElseSucceed(() => false),
   );
+  const pruneActiveThreadSteps = yield* Config.Boolean("T3CODE_PRUNE_ACTIVE_THREAD_STEPS").pipe(
+    Config.withDefault(false),
+    Effect.orDie,
+  );
   const checkpointWalPassive = Effect.scoped(
     Effect.gen(function* () {
       const writer = yield* sql.reserve;
-      yield* writer
+      const rows = yield* writer
         .execute("PRAGMA wal_checkpoint(PASSIVE)", [], undefined)
         .pipe(Effect.uninterruptible);
+      const row = rows[0];
+      if (
+        typeof row?.busy === "number" &&
+        typeof row.log === "number" &&
+        typeof row.checkpointed === "number"
+      ) {
+        return { busy: row.busy, log: row.log, checkpointed: row.checkpointed };
+      }
+      return null;
     }),
-  ).pipe(Effect.catch((cause) => Effect.logWarning("WAL passive checkpoint failed", { cause })));
+  ).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("WAL passive checkpoint failed", { cause }).pipe(Effect.as(null)),
+    ),
+  );
   const reclaimPermit = yield* Semaphore.make(1);
   let warnedLegacyAutoVacuum = false;
 
@@ -184,7 +202,9 @@ const make = Effect.gen(function* () {
               if (reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES) {
                 warnedLegacyAutoVacuum = true;
                 yield* Effect.logWarning(
-                  `Database has ${formatGiB(reclaimableBytes)} reclaimable with auto_vacuum = NONE. Stop T3 Code and run offline repair to enable auto_vacuum = INCREMENTAL: ${compactCommand}`,
+                  doctorTargetsThisDatabase
+                    ? `Database has ${formatGiB(reclaimableBytes)} reclaimable with auto_vacuum = NONE. Stop T3 Code and run offline repair to enable auto_vacuum = INCREMENTAL: ${compactCommand}`
+                    : `Database ${config.dbPath} has ${formatGiB(reclaimableBytes)} reclaimable with auto_vacuum = NONE. Stop the server and run an offline VACUUM after setting PRAGMA auto_vacuum = INCREMENTAL on that database.`,
                 );
               }
             }
@@ -197,6 +217,12 @@ const make = Effect.gen(function* () {
           let publishedAt = yield* Clock.monotonicTimeNanos;
           let walCheckedAt: bigint | undefined;
           let attemptedWalCheckpoint = false;
+          let pendingWalRecheck = false;
+          // Run one passive checkpoint before the first batch so batch 1 can reset the WAL via journal_size_limit.
+          if (reclaimed < limit && (yield* walOverLimit)) {
+            attemptedWalCheckpoint = true;
+            yield* checkpointWalPassive;
+          }
           while (reclaimed < limit) {
             // Immediately rejoining the writer queue increases foreground write latency.
             if (reclaimed > 0) yield* Effect.sleep(Math.max(2, heldMs * RECLAIM_REST_FACTOR));
@@ -211,14 +237,24 @@ const make = Effect.gen(function* () {
             if ((yield* reclaimBatch(batch)) < batch) break;
             // While a reader holds a snapshot, as the launcher's backup before an update does, the WAL only
             // grows. Checked after a batch, because it takes a commit to shrink the file once the reader ends.
-            if (walCheckedAt === undefined || now - walCheckedAt >= 1_000_000_000n) {
+            if (
+              pendingWalRecheck ||
+              walCheckedAt === undefined ||
+              now - walCheckedAt >= 1_000_000_000n
+            ) {
               walCheckedAt = now;
               if (yield* walOverLimit) {
-                if (attemptedWalCheckpoint) break;
-                attemptedWalCheckpoint = true;
-                yield* checkpointWalPassive;
-                if (yield* walOverLimit) break;
+                if (!attemptedWalCheckpoint) {
+                  attemptedWalCheckpoint = true;
+                  const cp = yield* checkpointWalPassive;
+                  if (cp !== null && cp.busy === 0 && cp.log > 0 && cp.checkpointed === cp.log) {
+                    pendingWalRecheck = true;
+                    continue;
+                  }
+                }
+                break;
               }
+              pendingWalRecheck = false;
             }
           }
         }).pipe(
@@ -259,16 +295,18 @@ const make = Effect.gen(function* () {
         if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
           return NO_STEPS_PRUNED;
         // A pass can take hours at this pace, so turning the setting off ends it.
-        return yield* maintenance.pruneSteps({ betweenPages }).pipe(
-          Effect.raceFirst(
-            changes.pipe(
-              Stream.filter((next) => !next.deleteOldToolCalls),
-              Stream.concat(Stream.never),
-              Stream.runHead,
-              Effect.as(NO_STEPS_PRUNED),
+        return yield* maintenance
+          .pruneSteps({ betweenPages, includeActiveThreads: pruneActiveThreadSteps })
+          .pipe(
+            Effect.raceFirst(
+              changes.pipe(
+                Stream.filter((next) => !next.deleteOldToolCalls),
+                Stream.concat(Stream.never),
+                Stream.runHead,
+                Effect.as(NO_STEPS_PRUNED),
+              ),
             ),
-          ),
-        );
+          );
       }),
     );
     const result = { ...events, ...steps };

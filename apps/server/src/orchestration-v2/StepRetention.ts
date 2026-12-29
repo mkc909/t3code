@@ -20,6 +20,7 @@ const ACTIVE_THREAD_STEP_RETENTION_DAYS = 2;
 const ACTIVE_COMPACTED_STEP_DAYS = 7;
 
 const THREAD_PAGE_SIZE = 500;
+const STEP_SCAN_PAGE_SIZE = 200;
 // Bounds how long one statement holds the writer; see PURGE_BATCH_SIZE in ProjectionMaintenance.
 const STEP_BATCH_SIZE = 50;
 const NODE_PAGE_SIZE = 200;
@@ -103,6 +104,38 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
         THEN COALESCE(json_extract(payload_json, '$.toolName'), '') LIKE '%preview_recording_stop'
         ELSE 1 END)`;
 
+  const cleanupDeletedItems = Effect.fnUntraced(function* (
+    threadId: string,
+    rows: ReadonlyArray<{ readonly id: string; readonly node_id: string | null }>,
+  ) {
+    yield* sql`
+      DELETE FROM orchestration_v2_turn_item_positions
+      WHERE thread_id = ${threadId}
+        AND turn_item_id IN ${sql.in(rows.map((row) => row.id))}
+    `;
+    const nodeIds = rows.flatMap((row) => row.node_id ?? []);
+    if (nodeIds.length === 0) return;
+    yield* sql`
+      DELETE FROM orchestration_v2_projection_nodes
+      WHERE node_id IN ${sql.in(nodeIds)}
+        AND kind IN ('tool_call', 'reasoning')
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items AS other
+          WHERE other.node_id = orchestration_v2_projection_nodes.node_id
+        )
+        -- Nodes stay within their thread; this uses thread_run_idx since parent_idx was dropped in 136.
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_nodes AS child
+          WHERE child.thread_id = orchestration_v2_projection_nodes.thread_id
+            AND child.parent_node_id = orchestration_v2_projection_nodes.node_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+          WHERE subagent.parent_node_id = orchestration_v2_projection_nodes.node_id
+        )
+    `;
+  });
+
   const deleteIdleSteps = Effect.fnUntraced(function* (
     now: DateTime.Utc,
     betweenPages: Effect.Effect<void>,
@@ -153,16 +186,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                 RETURNING turn_item_id AS id, node_id
               `;
               if (rows.length === 0) return 0;
-              yield* sql`
-                DELETE FROM orchestration_v2_turn_item_positions
-                WHERE thread_id = ${thread.thread_id}
-                  AND turn_item_id IN ${sql.in(rows.map((row) => row.id))}
-              `;
-              yield* sql`
-                DELETE FROM orchestration_v2_projection_nodes
-                WHERE node_id IN ${sql.in(rows.flatMap((row) => row.node_id ?? []))}
-                  AND kind IN ('tool_call', 'reasoning')
-              `;
+              yield* cleanupDeletedItems(thread.thread_id, rows);
               return rows.length;
             }),
           );
@@ -196,26 +220,65 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       AND compaction.updated_at >= item.updated_at
   )`;
 
-  const cleanupDeletedItems = Effect.fnUntraced(function* (
+  const deleteMatchingSteps = Effect.fnUntraced(function* (
     threadId: string,
-    rows: ReadonlyArray<{ readonly id: string; readonly node_id: string | null }>,
+    eligible: typeof unread,
+    maxOrdinal: number | null,
+    betweenPages: Effect.Effect<void>,
   ) {
-    yield* sql`
-      DELETE FROM orchestration_v2_turn_item_positions
-      WHERE thread_id = ${threadId}
-        AND turn_item_id IN ${sql.in(rows.map((row) => row.id))}
-    `;
-    const nodeIds = rows.flatMap((row) => row.node_id ?? []);
-    if (nodeIds.length === 0) return;
-    yield* sql`
-      DELETE FROM orchestration_v2_projection_nodes
-      WHERE node_id IN ${sql.in(nodeIds)}
-        AND kind IN ('tool_call', 'reasoning')
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items AS other
-          WHERE other.node_id = orchestration_v2_projection_nodes.node_id
-        )
-    `;
+    const upperBound = maxOrdinal === null ? sql`` : sql`AND item.ordinal < ${maxOrdinal}`;
+    let deleted = 0;
+    for (let cursor = -1; ;) {
+      const rows = yield* sql<{
+        readonly row_id: number;
+        readonly ordinal: number;
+        readonly eligible: number;
+      }>`
+        SELECT item.rowid AS row_id, item.ordinal, ${eligible} AS eligible
+        FROM orchestration_v2_projection_turn_items AS item
+          INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx
+        WHERE item.thread_id = ${threadId}
+          AND item.ordinal > ${cursor}
+          ${upperBound}
+          AND item.inline_work_output >= 0
+        ORDER BY item.ordinal
+        LIMIT ${STEP_SCAN_PAGE_SIZE}
+      `.pipe(NodeSqliteClient.readOnly);
+      yield* Effect.yieldNow;
+      yield* betweenPages;
+      const candidates = rows.filter((row) => row.eligible === 1).map((row) => row.row_id);
+      for (let offset = 0; offset < candidates.length; offset += STEP_BATCH_SIZE) {
+        const batchRowIds = candidates.slice(offset, offset + STEP_BATCH_SIZE);
+        const removed = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const deletedRows = yield* sql<{
+              readonly id: string;
+              readonly node_id: string | null;
+            }>`
+              DELETE FROM orchestration_v2_projection_turn_items AS item
+              WHERE item.rowid IN ${sql.in(batchRowIds)}
+                AND item.thread_id = ${threadId}
+                AND ${eligible}
+                AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads AS thread
+                  WHERE thread.thread_id = ${threadId}
+                    AND thread.deleted_at IS NULL
+                    AND NOT ${protectedThread}
+                )
+              RETURNING turn_item_id AS id, node_id
+            `;
+            if (deletedRows.length === 0) return 0;
+            yield* cleanupDeletedItems(threadId, deletedRows);
+            return deletedRows.length;
+          }),
+        );
+        deleted += removed;
+        yield* Effect.yieldNow;
+      }
+      const last = rows.at(-1);
+      if (last === undefined || rows.length < STEP_SCAN_PAGE_SIZE) return deleted;
+      cursor = last.ordinal;
+    }
   });
 
   const deleteActiveThreadSteps = Effect.fnUntraced(function* (
@@ -229,6 +292,32 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       DateTime.subtract(now, { days: ACTIVE_COMPACTED_STEP_DAYS }),
     );
     const compactedPastCutoff = compactedPast(compactedStepCutoff);
+    const compactedEligible = sql`
+      item.type IN ${stepTypes}
+      AND ${unread}
+      AND ${compactedPastCutoff}
+      AND (
+        (
+          item.run_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS run
+            WHERE run.run_id = item.run_id
+              AND run.thread_id = item.thread_id
+              AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+          )
+        )
+        OR (
+          item.run_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_nodes AS root
+              INDEXED BY orchestration_v2_projection_nodes_live_idx
+            WHERE root.thread_id = item.thread_id
+              AND root.kind = 'root_turn'
+              AND root.run_id IS NULL
+              AND root.status IN ('pending', 'starting', 'running', 'waiting')
+          )
+        )
+      )`;
     let deleted = 0;
 
     for (let cursor = 0; ;) {
@@ -236,7 +325,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
         readonly row_id: number;
         readonly thread_id: string;
         readonly retain_from_ordinal: number | null;
-        readonly has_old_compaction: number;
+        readonly max_compaction_ordinal: number | null;
       }>`
         SELECT thread.rowid AS row_id, thread.thread_id,
           (
@@ -246,12 +335,12 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             ORDER BY run.ordinal DESC
             LIMIT 1 OFFSET ${ACTIVE_THREAD_RETAINED_RUNS - 1}
           ) AS retain_from_ordinal,
-          EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_turn_items AS compaction
+          (
+            SELECT MAX(compaction.ordinal) FROM orchestration_v2_projection_turn_items AS compaction
               INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
             WHERE compaction.thread_id = thread.thread_id
               AND ${oldCompaction(compactedStepCutoff)}
-          ) AS has_old_compaction
+          ) AS max_compaction_ordinal
         FROM orchestration_v2_projection_threads AS thread
         WHERE thread.rowid > ${cursor}
           AND thread.deleted_at IS NULL
@@ -263,103 +352,33 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       for (const thread of threads) {
         if (thread.retain_from_ordinal !== null) {
           const retainFromOrdinal = thread.retain_from_ordinal;
-          for (;;) {
-            const removed = yield* sql.withTransaction(
-              Effect.gen(function* () {
-                const rows = yield* sql<{ readonly id: string; readonly node_id: string | null }>`
-                  DELETE FROM orchestration_v2_projection_turn_items
-                  WHERE rowid IN (
-                    SELECT item.rowid FROM orchestration_v2_projection_turn_items AS item
-                      INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
-                    WHERE item.thread_id = ${thread.thread_id}
-                      AND item.type IN ${stepTypes}
-                      AND ${unread}
-                      AND item.updated_at <= ${activeStepCutoff}
-                      AND item.run_id IS NOT NULL
-                      AND EXISTS (
-                        SELECT 1 FROM orchestration_v2_projection_runs AS run
-                        WHERE run.run_id = item.run_id
-                          AND run.thread_id = item.thread_id
-                          AND run.ordinal < ${retainFromOrdinal}
-                          AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-                      )
-                    LIMIT ${STEP_BATCH_SIZE}
-                  )
-                    AND EXISTS (
-                      SELECT 1 FROM orchestration_v2_projection_threads AS thread
-                      WHERE thread.thread_id = ${thread.thread_id}
-                        AND thread.deleted_at IS NULL
-                        AND NOT ${protectedThread}
-                    )
-                  RETURNING turn_item_id AS id, node_id
-                `;
-                if (rows.length === 0) return 0;
-                yield* cleanupDeletedItems(thread.thread_id, rows);
-                return rows.length;
-              }),
-            );
-            deleted += removed;
-            yield* Effect.yieldNow;
-            yield* betweenPages;
-            if (removed < STEP_BATCH_SIZE) break;
-          }
+          const standingEligible = sql`
+            item.type IN ${stepTypes}
+            AND ${unread}
+            AND item.updated_at <= ${activeStepCutoff}
+            AND item.run_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs AS run
+              WHERE run.run_id = item.run_id
+                AND run.thread_id = item.thread_id
+                AND run.ordinal < ${retainFromOrdinal}
+                AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+            )`;
+          deleted += yield* deleteMatchingSteps(
+            thread.thread_id,
+            standingEligible,
+            null,
+            betweenPages,
+          );
         }
 
-        if (thread.has_old_compaction === 1) {
-          for (;;) {
-            const removed = yield* sql.withTransaction(
-              Effect.gen(function* () {
-                const rows = yield* sql<{ readonly id: string; readonly node_id: string | null }>`
-                  DELETE FROM orchestration_v2_projection_turn_items
-                  WHERE rowid IN (
-                    SELECT item.rowid FROM orchestration_v2_projection_turn_items AS item
-                      INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
-                    WHERE item.thread_id = ${thread.thread_id}
-                      AND item.type IN ${stepTypes}
-                      AND ${unread}
-                      AND ${compactedPastCutoff}
-                      AND (
-                        (
-                          item.run_id IS NOT NULL
-                          AND EXISTS (
-                            SELECT 1 FROM orchestration_v2_projection_runs AS run
-                            WHERE run.run_id = item.run_id
-                              AND run.thread_id = item.thread_id
-                              AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-                          )
-                        )
-                        OR (
-                          item.run_id IS NULL
-                          AND NOT EXISTS (
-                            SELECT 1 FROM orchestration_v2_projection_nodes AS root
-                              INDEXED BY orchestration_v2_projection_nodes_live_idx
-                            WHERE root.thread_id = item.thread_id
-                              AND root.kind = 'root_turn'
-                              AND root.run_id IS NULL
-                              AND root.status IN ('pending', 'starting', 'running', 'waiting')
-                          )
-                        )
-                      )
-                    LIMIT ${STEP_BATCH_SIZE}
-                  )
-                    AND EXISTS (
-                      SELECT 1 FROM orchestration_v2_projection_threads AS thread
-                      WHERE thread.thread_id = ${thread.thread_id}
-                        AND thread.deleted_at IS NULL
-                        AND NOT ${protectedThread}
-                    )
-                  RETURNING turn_item_id AS id, node_id
-                `;
-                if (rows.length === 0) return 0;
-                yield* cleanupDeletedItems(thread.thread_id, rows);
-                return rows.length;
-              }),
-            );
-            deleted += removed;
-            yield* Effect.yieldNow;
-            yield* betweenPages;
-            if (removed < STEP_BATCH_SIZE) break;
-          }
+        if (thread.max_compaction_ordinal !== null) {
+          deleted += yield* deleteMatchingSteps(
+            thread.thread_id,
+            compactedEligible,
+            thread.max_compaction_ordinal,
+            betweenPages,
+          );
         }
       }
 
