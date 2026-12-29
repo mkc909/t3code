@@ -2,17 +2,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+
+import { DATABASE_COMPACTION_RECOMMENDED_BYTES } from "@t3tools/contracts/settings";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
@@ -208,4 +212,491 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect(
+  "attempts one passive WAL checkpoint when WAL is over limit and resumes when cleared",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES + 1;
+      let checkpoints = 0;
+      const pinned = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) =>
+          fs
+            .stat(target)
+            .pipe(
+              Effect.map((info) =>
+                target.endsWith("-wal") ? { ...info, size: ByteSize.bytes(walBytes) } : info,
+              ),
+            ),
+      });
+      const baseSqlLayer = Layer.provide(Sqlite.layerConfig, testConfig);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              get(target, prop, receiver) {
+                if (prop === "reserve") {
+                  return Effect.map(
+                    target.reserve,
+                    (conn) =>
+                      new Proxy(conn, {
+                        get(connTarget, connProp, connReceiver) {
+                          if (connProp === "execute") {
+                            return (
+                              statement: string,
+                              params: ReadonlyArray<unknown>,
+                              transformRows: undefined,
+                            ) => {
+                              if (statement === "PRAGMA wal_checkpoint(PASSIVE)") {
+                                checkpoints += 1;
+                                walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES;
+                              }
+                              return connTarget.execute(statement, params, transformRows);
+                            };
+                          }
+                          return Reflect.get(connTarget, connProp, connReceiver);
+                        },
+                      }),
+                  );
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        yield* sql`CREATE TABLE discarded (value BLOB)`;
+        yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+        yield* sql`DROP TABLE discarded`;
+        const reclaim = storage.reclaim.pipe(
+          Effect.provideService(Clock.Clock, {
+            ...(yield* Clock.Clock),
+            sleep: () => Effect.yieldNow,
+          }),
+        );
+        yield* reclaim;
+        assert.equal(checkpoints, 1);
+        assert.equal(yield* freePages, 0);
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, pinned)),
+            Layer.provide(ProjectionMaintenance.layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provideMerge(wrappedSqlLayer),
+            Layer.provideMerge(testConfig),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "legacy auto_vacuum = NONE skips incremental_vacuum and warns once when backlog reaches 1 GiB",
+  () =>
+    Effect.gen(function* () {
+      const warnings: Array<string> = [];
+      const logger = Logger.make((options) => {
+        if (options.logLevel === "Warn") {
+          warnings.push(String(options.message));
+        }
+      });
+      const baseSqlLayer = Layer.provide(
+        Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql.unsafe("PRAGMA auto_vacuum = NONE");
+            yield* sql`VACUUM`;
+          }),
+        ).pipe(Layer.provideMerge(Sqlite.layerConfig)),
+        testConfig,
+      );
+      const fakeFreePages = Math.ceil(DATABASE_COMPACTION_RECOMMENDED_BYTES / 4096);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              apply(target, thisArg, argArray) {
+                const strings = argArray[0];
+                if (Array.isArray(strings) && strings.join("").trim() === "PRAGMA freelist_count") {
+                  return Effect.succeed([{ freelist_count: fakeFreePages }]);
+                }
+                return Reflect.apply(target, thisArg, argArray);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        assert.deepEqual(yield* sql`PRAGMA auto_vacuum`, [{ auto_vacuum: 0 }]);
+        yield* storage.reclaim;
+        yield* storage.reclaim;
+        assert.lengthOf(warnings, 1);
+        assert.include(warnings[0]!, "auto_vacuum = NONE");
+        assert.include(warnings[0]!, "doctor");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            DatabaseStorage.layer.pipe(
+              Layer.provide(ProjectionMaintenance.layer),
+              Layer.provide(ServerSettings.layerTest()),
+              Layer.provideMerge(wrappedSqlLayer),
+              Layer.provideMerge(testConfig),
+            ),
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["before-loop", "mid-loop"] as const)(
+  "resets peak WAL on the follow-up batch after a complete passive checkpoint (%s)",
+  (phase) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let walBytes =
+        phase === "before-loop" ? Sqlite.WAL_SIZE_LIMIT_BYTES + 1 : Sqlite.WAL_SIZE_LIMIT_BYTES;
+      let checkpoints = 0;
+      let checkpointed = false;
+      let vacuumBatches = 0;
+      let nowNanos = 0n;
+      const pinned = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) =>
+          fs
+            .stat(target)
+            .pipe(
+              Effect.map((info) =>
+                target.endsWith("-wal") ? { ...info, size: ByteSize.bytes(walBytes) } : info,
+              ),
+            ),
+      });
+      const baseSqlLayer = Layer.provide(Sqlite.layerConfig, testConfig);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              get(target, prop, receiver) {
+                if (prop === "reserve") {
+                  return Effect.map(
+                    target.reserve,
+                    (conn) =>
+                      new Proxy(conn, {
+                        get(connTarget, connProp, connReceiver) {
+                          if (connProp === "execute") {
+                            return (
+                              statement: string,
+                              params: ReadonlyArray<unknown>,
+                              transformRows: undefined,
+                            ) => {
+                              if (statement === "PRAGMA wal_checkpoint(PASSIVE)") {
+                                checkpoints += 1;
+                                checkpointed = true;
+                                // Real SQLite keeps peak WAL size until the next commit.
+                                return Effect.succeed([{ busy: 0, log: 10, checkpointed: 10 }]);
+                              }
+                              if (statement.startsWith("PRAGMA incremental_vacuum(")) {
+                                vacuumBatches += 1;
+                                if (checkpointed) {
+                                  walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES;
+                                } else if (phase === "mid-loop" && vacuumBatches === 2) {
+                                  walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES + 1;
+                                }
+                              }
+                              return connTarget.execute(statement, params, transformRows);
+                            };
+                          }
+                          return Reflect.get(connTarget, connProp, connReceiver);
+                        },
+                      }),
+                  );
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        yield* sql`CREATE TABLE discarded (value BLOB)`;
+        yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+        yield* sql`DROP TABLE discarded`;
+        const baseClock = yield* Clock.Clock;
+        const fakeClock = {
+          ...baseClock,
+          sleep: () => Effect.yieldNow,
+          monotonicTimeNanos: Effect.sync(() => {
+            nowNanos += 1_500_000_000n;
+            return nowNanos;
+          }),
+        };
+        yield* storage.reclaim.pipe(Effect.provideService(Clock.Clock, fakeClock));
+        assert.equal(checkpoints, 1);
+        assert.equal(yield* freePages, 0);
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, pinned)),
+            Layer.provide(ProjectionMaintenance.layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provideMerge(wrappedSqlLayer),
+            Layer.provideMerge(testConfig),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["busy", "still-over-limit"] as const)(
+  "stops early when WAL stays pinned after passive checkpoint (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES;
+      let checkpoints = 0;
+      let vacuumBatches = 0;
+      let nowNanos = 0n;
+      const pinned = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) =>
+          fs
+            .stat(target)
+            .pipe(
+              Effect.map((info) =>
+                target.endsWith("-wal") ? { ...info, size: ByteSize.bytes(walBytes) } : info,
+              ),
+            ),
+      });
+      const baseSqlLayer = Layer.provide(Sqlite.layerConfig, testConfig);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              get(target, prop, receiver) {
+                if (prop === "reserve") {
+                  return Effect.map(
+                    target.reserve,
+                    (conn) =>
+                      new Proxy(conn, {
+                        get(connTarget, connProp, connReceiver) {
+                          if (connProp === "execute") {
+                            return (
+                              statement: string,
+                              params: ReadonlyArray<unknown>,
+                              transformRows: undefined,
+                            ) => {
+                              if (statement === "PRAGMA wal_checkpoint(PASSIVE)") {
+                                checkpoints += 1;
+                                return Effect.succeed([
+                                  mode === "busy"
+                                    ? { busy: 1, log: 10, checkpointed: 5 }
+                                    : { busy: 0, log: 10, checkpointed: 10 },
+                                ]);
+                              }
+                              if (statement.startsWith("PRAGMA incremental_vacuum(")) {
+                                vacuumBatches += 1;
+                                if (vacuumBatches === 2) {
+                                  walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES + 1;
+                                }
+                              }
+                              return connTarget.execute(statement, params, transformRows);
+                            };
+                          }
+                          return Reflect.get(connTarget, connProp, connReceiver);
+                        },
+                      }),
+                  );
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        yield* sql`CREATE TABLE discarded (value BLOB)`;
+        yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+        yield* sql`DROP TABLE discarded`;
+        const baseClock = yield* Clock.Clock;
+        const fakeClock = {
+          ...baseClock,
+          sleep: () => Effect.yieldNow,
+          monotonicTimeNanos: Effect.sync(() => {
+            nowNanos += 1_500_000_000n;
+            return nowNanos;
+          }),
+        };
+        yield* storage.reclaim.pipe(Effect.provideService(Clock.Clock, fakeClock));
+        assert.equal(checkpoints, 1);
+        assert.equal(vacuumBatches, mode === "busy" ? 2 : 3);
+        assert.isAbove(yield* freePages, 0);
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, pinned)),
+            Layer.provide(ProjectionMaintenance.layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provideMerge(wrappedSqlLayer),
+            Layer.provideMerge(testConfig),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "legacy auto_vacuum = NONE names dbPath instead of doctor when dbPath is outside userdata",
+  () =>
+    Effect.gen(function* () {
+      const warnings: Array<string> = [];
+      const logger = Logger.make((options) => {
+        if (options.logLevel === "Warn") {
+          warnings.push(String(options.message));
+        }
+      });
+      const customConfigLayer = Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.gen(function* () {
+          const base = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const customDir = path.join(base.baseDir, "custom");
+          yield* fs.makeDirectory(customDir, { recursive: true });
+          return ServerConfig.make({
+            ...base,
+            dbPath: path.join(customDir, "statev2.sqlite"),
+          });
+        }),
+      ).pipe(Layer.provide(testConfig));
+      const baseSqlLayer = Layer.provide(
+        Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql.unsafe("PRAGMA auto_vacuum = NONE");
+            yield* sql`VACUUM`;
+          }),
+        ).pipe(Layer.provideMerge(Sqlite.layerConfig)),
+        customConfigLayer,
+      );
+      const fakeFreePages = Math.ceil(DATABASE_COMPACTION_RECOMMENDED_BYTES / 4096);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              apply(target, thisArg, argArray) {
+                const strings = argArray[0];
+                if (Array.isArray(strings) && strings.join("").trim() === "PRAGMA freelist_count") {
+                  return Effect.succeed([{ freelist_count: fakeFreePages }]);
+                }
+                return Reflect.apply(target, thisArg, argArray);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        yield* storage.reclaim;
+        yield* storage.reclaim;
+        assert.lengthOf(warnings, 1);
+        assert.include(warnings[0]!, "auto_vacuum = NONE");
+        assert.include(warnings[0]!, config.dbPath);
+        assert.include(warnings[0]!, "PRAGMA auto_vacuum = INCREMENTAL");
+        assert.notInclude(warnings[0]!, "doctor");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            DatabaseStorage.layer.pipe(
+              Layer.provide(ProjectionMaintenance.layer),
+              Layer.provide(ServerSettings.layerTest()),
+              Layer.provideMerge(wrappedSqlLayer),
+              Layer.provideMerge(customConfigLayer),
+            ),
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true] as const)(
+  "forwards includeActiveThreads=%s from T3CODE_PRUNE_ACTIVE_THREAD_STEPS during compaction",
+  (enabled) =>
+    Effect.gen(function* () {
+      const captured = yield* Deferred.make<boolean | undefined>();
+      const maintenanceLayer = Layer.succeed(
+        ProjectionMaintenance.ProjectionMaintenanceV2,
+        ProjectionMaintenance.ProjectionMaintenanceV2.of({
+          pruneEventStore: () =>
+            Effect.succeed({
+              deletedEventCount: 0,
+              deletedReceiptCount: 0,
+              purgedRowCount: 0,
+              reclaimableBytes: 0,
+            }),
+          purgeDeletedThread: () => Effect.succeed(0),
+          pruneSteps: (options) =>
+            Deferred.succeed(captured, options?.includeActiveThreads).pipe(
+              Effect.as({ deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 }),
+            ),
+        }),
+      );
+      const fakePageCount = Math.ceil(DATABASE_COMPACTION_RECOMMENDED_BYTES / 4096) + 1;
+      const baseSqlLayer = Layer.provide(Sqlite.layerMemory, testConfig);
+      const wrappedSqlLayer = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              apply(target, thisArg, argArray) {
+                const strings = argArray[0];
+                const text = Array.isArray(strings) ? strings.join("").trim() : "";
+                if (text === "PRAGMA page_count") {
+                  return Effect.succeed([{ page_count: fakePageCount }]);
+                }
+                if (text === "PRAGMA freelist_count") {
+                  return Effect.succeed([{ freelist_count: 0 }]);
+                }
+                return Reflect.apply(target, thisArg, argArray);
+              },
+            }),
+        ),
+      ).pipe(Layer.provideMerge(baseSqlLayer));
+      const env = enabled ? { T3CODE_PRUNE_ACTIVE_THREAD_STEPS: "true" } : {};
+      yield* Effect.gen(function* () {
+        yield* DatabaseStorage.DatabaseStorage;
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(yield* Deferred.await(captured), enabled);
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(maintenanceLayer),
+            Layer.provide(ServerSettings.layerTest({ deleteOldToolCalls: true })),
+            Layer.provideMerge(wrappedSqlLayer),
+            Layer.provideMerge(testConfig),
+            Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

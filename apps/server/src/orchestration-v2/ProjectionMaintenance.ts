@@ -52,7 +52,10 @@ export interface ProjectionMaintenanceV2Shape {
    * Deletes the steps of idle threads, the tool output from before a compaction, and the nodes of
    * finished steps, which repeat their items.
    */
-  readonly pruneSteps: (options?: { readonly betweenPages?: Effect.Effect<void> }) => Effect.Effect<
+  readonly pruneSteps: (options?: {
+    readonly betweenPages?: Effect.Effect<void>;
+    readonly includeActiveThreads?: boolean;
+  }) => Effect.Effect<
     {
       readonly deletedStepCount: number;
       readonly expiredOutputCount: number;
@@ -920,12 +923,18 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const pruneSteps = Effect.fn("ProjectionMaintenance.pruneSteps")(
       function* ({
         betweenPages = Effect.void,
+        includeActiveThreads = false,
       }: {
         readonly betweenPages?: Effect.Effect<void>;
+        readonly includeActiveThreads?: boolean;
       } = {}) {
         const now = yield* DateTime.now;
+        const deletedIdleStepCount = yield* steps.deleteIdleSteps(now, betweenPages);
+        const deletedActiveStepCount = includeActiveThreads
+          ? yield* steps.deleteActiveThreadSteps(now, betweenPages)
+          : 0;
         return {
-          deletedStepCount: yield* steps.deleteIdleSteps(now, betweenPages),
+          deletedStepCount: deletedIdleStepCount + deletedActiveStepCount,
           expiredOutputCount: yield* steps.expireCompactedOutput(now, betweenPages),
           deletedNodeCount: yield* steps.deleteStepNodes(betweenPages),
         };

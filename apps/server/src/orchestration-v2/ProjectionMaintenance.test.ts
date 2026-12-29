@@ -40,6 +40,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as StepRetention from "./StepRetention.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
   makeDynamicToolItem,
@@ -468,6 +469,10 @@ const ingest = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
 
 const pruneSteps = Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2, (maintenance) =>
   maintenance.pruneSteps(),
+);
+const pruneActiveSteps = Effect.flatMap(
+  ProjectionMaintenance.ProjectionMaintenanceV2,
+  (maintenance) => maintenance.pruneSteps({ includeActiveThreads: true }),
 );
 
 const itemIds = (threadId: ThreadId) =>
@@ -1560,4 +1565,928 @@ it.effect("a live fork keeps its history when the deleted fork between them is d
     yield* maintenance.pruneEventStore();
     assert.isAbove(yield* contentRowCount(source.id), 0);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "active standing thread prunes terminal steps older than 50 runs and 2 days while keeping protected state",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const recent = DateTime.add(now, { hours: 12 });
+      const sql = yield* SqlClient.SqlClient;
+      const seedStanding = (id: string, overrides: Partial<OrchestrationV2AppThread> = {}) => {
+        const threadId = ThreadId.make(`thread:${id}`);
+        const events: Array<OrchestrationV2DomainEvent> = [
+          threadCreatedEvent(`event:${id}:thread`, makeFixtureThread(threadId, now, overrides)),
+        ];
+        for (let ordinal = 1; ordinal <= 55; ordinal++) {
+          const runId = RunId.make(`run:${id}:${ordinal}`);
+          const status =
+            ordinal === 55 || ordinal === 2 ? ("running" as const) : ("completed" as const);
+          events.push(
+            runEvent(
+              `event:${id}:run:${ordinal}`,
+              "run.created",
+              makeRun(threadId, runId, now, { ordinal, status }),
+            ),
+          );
+          if (ordinal >= 6) {
+            events.push(
+              turnItemUpdatedEvent(
+                `event:${id}:item:run:${ordinal}`,
+                makeDynamicToolItem(threadId, TurnItemId.make(`${id}/run-${ordinal}`), now, {
+                  runId,
+                  ordinal: ordinal * 10,
+                }),
+              ),
+            );
+          }
+        }
+        const run1 = RunId.make(`run:${id}:1`);
+        const run2 = RunId.make(`run:${id}:2`);
+        const run3 = RunId.make(`run:${id}:3`);
+        const unrefToolNode = NodeId.make(`node:${id}:tool`);
+        const unrefReasoningNode = NodeId.make(`node:${id}:reasoning`);
+        const sharedNode = NodeId.make(`node:${id}:shared`);
+        for (const [nodeId, kind] of [
+          [unrefToolNode, "tool_call"],
+          [unrefReasoningNode, "reasoning"],
+          [sharedNode, "tool_call"],
+        ] as const) {
+          events.push(
+            nodeUpdatedEvent(
+              `event:${id}:node:${nodeId}`,
+              makeNode(threadId, nodeId, now, { runId: run1, kind, status: "completed" }),
+            ),
+          );
+        }
+        const baseItem = (name: string, ordinal: number) => {
+          const {
+            toolName: _toolName,
+            input: _input,
+            output: _output,
+            type: _type,
+            ...item
+          } = makeDynamicToolItem(threadId, TurnItemId.make(`${id}/${name}`), now, {
+            runId: run1,
+            ordinal,
+          });
+          return item;
+        };
+        events.push(
+          turnItemUpdatedEvent(
+            `event:${id}:item:old-tool`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/old-tool`), now, {
+              runId: run1,
+              nodeId: unrefToolNode,
+              ordinal: 1,
+            }),
+          ),
+          turnItemUpdatedEvent(`event:${id}:item:old-reasoning`, {
+            ...baseItem("old-reasoning", 2),
+            nodeId: unrefReasoningNode,
+            type: "reasoning",
+            text: "thinking",
+            streaming: false,
+          } as OrchestrationV2TurnItem),
+          turnItemUpdatedEvent(
+            `event:${id}:item:old-shared`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/old-shared`), now, {
+              runId: run1,
+              nodeId: sharedNode,
+              ordinal: 3,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:item:failed-shared`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/failed-shared`), now, {
+              runId: run1,
+              nodeId: sharedNode,
+              ordinal: 4,
+              status: "failed",
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:item:recent-old-run`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/recent-old-run`), recent, {
+              runId: run3,
+              ordinal: 5,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:item:active-old-run`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/active-old-run`), now, {
+              runId: run2,
+              ordinal: 6,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:item:recording`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/recording`), now, {
+              runId: run1,
+              ordinal: 7,
+              toolName: "mcp__t3-code__preview_recording_stop",
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${id}:item:inline`,
+            makeDynamicToolItem(threadId, TurnItemId.make(`${id}/inline`), now, {
+              runId: run1,
+              ordinal: 8,
+              output: { htmlRender: { attachmentId: "page" } },
+            }),
+          ),
+          turnItemUpdatedEvent(`event:${id}:item:compaction`, {
+            ...baseItem("compaction", 9),
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+          turnItemUpdatedEvent(`event:${id}:item:user`, {
+            ...baseItem("user", 10),
+            type: "user_message",
+            messageId: MessageId.make(`message:${id}:user`),
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Hello",
+            attachments: [],
+          } as OrchestrationV2TurnItem),
+          turnItemUpdatedEvent(`event:${id}:item:assistant`, {
+            ...baseItem("assistant", 11),
+            type: "assistant_message",
+            messageId: MessageId.make(`message:${id}:assistant`),
+            text: "Done",
+            attachments: [],
+            streaming: false,
+          } as OrchestrationV2TurnItem),
+        );
+        return events;
+      };
+
+      const sideId = ThreadId.make("thread:standing-side");
+      const forkedSourceId = ThreadId.make("thread:standing-forked");
+      yield* ingest([
+        ...seedStanding("standing"),
+        ...seedStanding("standing-side", {
+          lineage: {
+            parentThreadId: ThreadId.make("thread:standing"),
+            rootThreadId: ThreadId.make("thread:standing"),
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        }),
+        ...seedStanding("standing-forked"),
+        threadCreatedEvent(
+          "event:standing-live-fork",
+          makeFixtureThread(ThreadId.make("thread:standing-live-fork"), now, {
+            forkedFrom: {
+              type: "run",
+              threadId: forkedSourceId,
+              runId: RunId.make("run:standing-forked:1"),
+            },
+          }),
+        ),
+      ]);
+
+      yield* TestClock.adjust("2 days");
+      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.include(yield* itemIds(ThreadId.make("thread:standing")), "standing/old-tool");
+      const first = yield* pruneActiveSteps;
+      assert.equal(first.deletedStepCount, 3);
+
+      const standingItems = yield* itemIds(ThreadId.make("thread:standing"));
+      for (const removed of ["old-tool", "old-reasoning", "old-shared"]) {
+        assert.notInclude(standingItems, `standing/${removed}`);
+      }
+      for (const kept of [
+        "failed-shared",
+        "recent-old-run",
+        "active-old-run",
+        "recording",
+        "inline",
+        "compaction",
+        "user",
+        "assistant",
+        "run-6",
+        "run-55",
+      ]) {
+        assert.include(standingItems, `standing/${kept}`);
+      }
+
+      const positions = yield* sql<{ readonly turn_item_id: string }>`
+        SELECT turn_item_id FROM orchestration_v2_turn_item_positions
+        WHERE thread_id = 'thread:standing'
+          AND turn_item_id IN ('standing/old-tool', 'standing/old-reasoning', 'standing/old-shared')
+      `;
+      assert.lengthOf(positions, 0);
+
+      const nodes = yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE thread_id = 'thread:standing'
+          AND node_id IN (
+            'node:standing:tool',
+            'node:standing:reasoning',
+            'node:standing:shared'
+          )
+      `;
+      assert.deepEqual(
+        nodes.map((row) => row.node_id),
+        ["node:standing:shared"],
+      );
+
+      for (const protectedId of [sideId, forkedSourceId]) {
+        const prefix = protectedId.slice("thread:".length);
+        const ids = yield* itemIds(protectedId);
+        assert.include(ids, `${prefix}/old-tool`);
+        assert.include(ids, `${prefix}/old-reasoning`);
+        assert.include(ids, `${prefix}/old-shared`);
+      }
+
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "compacted active thread with fewer than 50 runs deletes pre-compaction terminal steps at 7 days",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:compacted-7d");
+      const liveRootThreadId = ThreadId.make("thread:compacted-7d-live-root");
+      const doneRun = RunId.make("run:compacted-7d:done");
+      const liveRun = RunId.make("run:compacted-7d:live");
+      const unrefNode = NodeId.make("node:compacted-7d:unref");
+      const sharedNode = NodeId.make("node:compacted-7d:shared");
+      const base = (
+        targetThreadId: ThreadId,
+        prefix: string,
+        name: string,
+        ordinal: number,
+        runId: RunId | null = doneRun,
+      ) => {
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...item
+        } = makeDynamicToolItem(targetThreadId, TurnItemId.make(`${prefix}/${name}`), now, {
+          runId,
+          ordinal,
+        });
+        return item;
+      };
+      const log = `${"line\n".repeat(4_000)}done`;
+      yield* ingest([
+        threadCreatedEvent("event:c7d:thread", makeFixtureThread(threadId, now)),
+        runEvent(
+          "event:c7d:run:done",
+          "run.created",
+          makeRun(threadId, doneRun, now, { ordinal: 1 }),
+        ),
+        runEvent(
+          "event:c7d:run:live",
+          "run.created",
+          makeRun(threadId, liveRun, now, { ordinal: 2, status: "running" }),
+        ),
+        nodeUpdatedEvent(
+          "event:c7d:node:unref",
+          makeNode(threadId, unrefNode, now, {
+            runId: doneRun,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:c7d:node:shared",
+          makeNode(threadId, sharedNode, now, {
+            runId: doneRun,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent("event:c7d:terminal-cmd", {
+          ...base(threadId, "c7d", "terminal-cmd", 1),
+          type: "command_execution",
+          input: "make",
+          output: log,
+          nodeId: unrefNode,
+        } as OrchestrationV2TurnItem),
+        turnItemUpdatedEvent(
+          "event:c7d:null-run-tool",
+          makeDynamicToolItem(threadId, TurnItemId.make("c7d/null-run-tool"), now, {
+            runId: null,
+            nodeId: sharedNode,
+            ordinal: 2,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:c7d:failed-shared",
+          makeDynamicToolItem(threadId, TurnItemId.make("c7d/failed-shared"), now, {
+            runId: doneRun,
+            nodeId: sharedNode,
+            ordinal: 3,
+            status: "failed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:c7d:other-provider",
+          makeDynamicToolItem(threadId, TurnItemId.make("c7d/other-provider"), now, {
+            runId: doneRun,
+            ordinal: 4,
+            providerThreadId: ProviderThreadId.make("provider-thread:other"),
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:c7d:live-run-step",
+          makeDynamicToolItem(threadId, TurnItemId.make("c7d/live-run-step"), now, {
+            runId: liveRun,
+            ordinal: 5,
+          }),
+        ),
+        turnItemUpdatedEvent("event:c7d:user", {
+          ...base(threadId, "c7d", "user", 6),
+          type: "user_message",
+          messageId: MessageId.make("message:c7d:user"),
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: "Prompt",
+          attachments: [],
+        } as OrchestrationV2TurnItem),
+        turnItemUpdatedEvent("event:c7d:compaction", {
+          ...base(threadId, "c7d", "compaction", 7),
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as OrchestrationV2TurnItem),
+        turnItemUpdatedEvent(
+          "event:c7d:post",
+          makeDynamicToolItem(threadId, TurnItemId.make("c7d/post"), now, {
+            runId: doneRun,
+            ordinal: 8,
+          }),
+        ),
+        threadCreatedEvent("event:c7d-root:thread", makeFixtureThread(liveRootThreadId, now)),
+        nodeUpdatedEvent(
+          "event:c7d-root:node",
+          makeNode(liveRootThreadId, NodeId.make("node:c7d-root:live"), now, {
+            kind: "root_turn",
+            status: "running",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:c7d-root:null-step",
+          makeDynamicToolItem(liveRootThreadId, TurnItemId.make("c7d-root/null-step"), now, {
+            runId: null,
+            ordinal: 1,
+          }),
+        ),
+        turnItemUpdatedEvent("event:c7d-root:compaction", {
+          ...base(liveRootThreadId, "c7d-root", "compaction", 2, null),
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as OrchestrationV2TurnItem),
+      ]);
+
+      yield* TestClock.adjust("2 days");
+      const at48h = yield* pruneSteps;
+      assert.equal(at48h.expiredOutputCount, 1);
+      assert.equal(at48h.deletedStepCount, 0);
+
+      yield* TestClock.adjust("5 days");
+      assert.equal((yield* pruneSteps).deletedStepCount, 0);
+      assert.include(yield* itemIds(threadId), "c7d/terminal-cmd");
+      const at7d = yield* pruneActiveSteps;
+      assert.equal(at7d.deletedStepCount, 2);
+
+      const ids = yield* itemIds(threadId);
+      assert.notInclude(ids, "c7d/terminal-cmd");
+      assert.notInclude(ids, "c7d/null-run-tool");
+      for (const kept of [
+        "c7d/failed-shared",
+        "c7d/other-provider",
+        "c7d/live-run-step",
+        "c7d/user",
+        "c7d/compaction",
+        "c7d/post",
+      ]) {
+        assert.include(ids, kept);
+      }
+
+      const nodes = yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE thread_id = 'thread:compacted-7d'
+          AND node_id IN ('node:compacted-7d:unref', 'node:compacted-7d:shared')
+      `;
+      assert.deepEqual(
+        nodes.map((row) => row.node_id),
+        ["node:compacted-7d:shared"],
+      );
+
+      assert.include(yield* itemIds(liveRootThreadId), "c7d-root/null-step");
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "surviving child node and subagent preserve their parent node when its step ages out",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:p23-parents");
+      const run1 = RunId.make("run:p23:1");
+      const childParent = NodeId.make("node:p23:child-parent");
+      const subagentParent = NodeId.make("node:p23:subagent-parent");
+      const unrefNode = NodeId.make("node:p23:unref");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent("event:p23:thread", makeFixtureThread(threadId, now)),
+      ];
+      for (let ordinal = 1; ordinal <= 55; ordinal++) {
+        events.push(
+          runEvent(
+            `event:p23:run:${ordinal}`,
+            "run.created",
+            makeRun(threadId, RunId.make(`run:p23:${ordinal}`), now, {
+              ordinal,
+              status: ordinal === 55 ? "running" : "completed",
+            }),
+          ),
+        );
+      }
+      events.push(
+        nodeUpdatedEvent(
+          "event:p23:node:child-parent",
+          makeNode(threadId, childParent, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:child",
+          makeNode(threadId, NodeId.make("node:p23:child"), now, {
+            runId: run1,
+            parentNodeId: childParent,
+            kind: "root_turn",
+            status: "running",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:subagent-parent",
+          makeNode(threadId, subagentParent, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:p23:node:unref",
+          makeNode(threadId, unrefNode, now, {
+            runId: run1,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:child-parent",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/child-parent"), now, {
+            runId: run1,
+            nodeId: childParent,
+            ordinal: 1,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:subagent-parent",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/subagent-parent"), now, {
+            runId: run1,
+            nodeId: subagentParent,
+            ordinal: 2,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:p23:item:unref",
+          makeDynamicToolItem(threadId, TurnItemId.make("p23/unref"), now, {
+            runId: run1,
+            nodeId: unrefNode,
+            ordinal: 3,
+          }),
+        ),
+      );
+      yield* ingest(events);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, run_id, parent_node_id, provider, origin, status,
+          updated_at, payload_json
+        ) VALUES (
+          'subagent:p23:surviving', ${threadId}, ${run1}, ${subagentParent},
+          'codex', 'spawn', 'completed', ${DateTime.formatIso(now)}, '{}'
+        )
+      `;
+
+      yield* TestClock.adjust("2 days");
+      assert.equal((yield* pruneActiveSteps).deletedStepCount, 3);
+
+      const remainingNodes = yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE thread_id = ${threadId}
+          AND node_id IN (${childParent}, ${subagentParent}, ${unrefNode})
+        ORDER BY node_id
+      `;
+      assert.deepEqual(
+        remainingNodes.map((row) => row.node_id),
+        [childParent, subagentParent],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["recent-update", "live-fork", "rolled-back-compaction", "live-root-turn"] as const)(
+  "preserves active step candidate when %s occurs between reader discovery and write",
+  (mutation) =>
+    Effect.gen(function* () {
+      const start = yield* DateTime.now;
+      const sql = yield* SqlClient.SqlClient;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(`thread:p31:${mutation}`);
+      const candidateId = TurnItemId.make(`p31/${mutation}/candidate`);
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent(`event:p31:${mutation}:thread`, makeFixtureThread(threadId, start)),
+      ];
+
+      if (mutation === "recent-update" || mutation === "live-fork") {
+        for (let ordinal = 1; ordinal <= 55; ordinal++) {
+          events.push(
+            runEvent(
+              `event:p31:${mutation}:run:${ordinal}`,
+              "run.created",
+              makeRun(threadId, RunId.make(`run:p31:${mutation}:${ordinal}`), start, {
+                ordinal,
+                status: ordinal === 55 ? "running" : "completed",
+              }),
+            ),
+          );
+        }
+        events.push(
+          turnItemUpdatedEvent(
+            `event:p31:${mutation}:candidate`,
+            makeDynamicToolItem(threadId, candidateId, start, {
+              runId: RunId.make(`run:p31:${mutation}:1`),
+              ordinal: 1,
+            }),
+          ),
+        );
+      } else {
+        const runId =
+          mutation === "rolled-back-compaction" ? RunId.make(`run:p31:${mutation}:1`) : null;
+        if (runId !== null) {
+          events.push(
+            runEvent(
+              `event:p31:${mutation}:run:1`,
+              "run.created",
+              makeRun(threadId, runId, start, { ordinal: 1, status: "completed" }),
+            ),
+          );
+        }
+        const {
+          toolName: _toolName,
+          input: _input,
+          output: _output,
+          type: _type,
+          ...compactionBase
+        } = makeDynamicToolItem(threadId, TurnItemId.make(`p31/${mutation}/compaction`), start, {
+          runId,
+          ordinal: 2,
+        });
+        events.push(
+          turnItemUpdatedEvent(
+            `event:p31:${mutation}:candidate`,
+            makeDynamicToolItem(threadId, candidateId, start, { runId, ordinal: 1 }),
+          ),
+          turnItemUpdatedEvent(`event:p31:${mutation}:compaction`, {
+            ...compactionBase,
+            type: "compaction",
+            driver: TEST_PROVIDER_DRIVER,
+          } as OrchestrationV2TurnItem),
+        );
+      }
+
+      yield* ingest(events);
+      yield* TestClock.adjust(
+        mutation === "recent-update" || mutation === "live-fork" ? "2 days" : "7 days",
+      );
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+
+      let pageCalls = 0;
+      const betweenPages = Effect.gen(function* () {
+        pageCalls += 1;
+        // Call 1 runs after the outer thread query; call 2 runs after the reader page query,
+        // directly before the write transaction.
+        if (pageCalls !== 2) return;
+        if (mutation === "recent-update") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET updated_at = ${nowIso}
+            WHERE turn_item_id = ${candidateId}
+          `;
+        } else if (mutation === "live-fork") {
+          yield* eventSink.write({
+            events: [
+              threadCreatedEvent(
+                `event:p31:${mutation}:fork`,
+                makeFixtureThread(ThreadId.make(`thread:p31:${mutation}:fork`), now, {
+                  forkedFrom: {
+                    type: "run",
+                    threadId,
+                    runId: RunId.make(`run:p31:${mutation}:1`),
+                  },
+                }),
+              ),
+            ],
+          });
+        } else if (mutation === "rolled-back-compaction") {
+          yield* sql`
+            UPDATE orchestration_v2_projection_runs
+            SET status = 'rolled_back'
+            WHERE run_id = ${`run:p31:${mutation}:1`}
+          `;
+        } else {
+          yield* eventSink.write({
+            events: [
+              nodeUpdatedEvent(
+                `event:p31:${mutation}:live-root`,
+                makeNode(threadId, NodeId.make(`node:p31:${mutation}:live-root`), now, {
+                  kind: "root_turn",
+                  status: "running",
+                }),
+              ),
+            ],
+          });
+        }
+      }).pipe(Effect.orDie);
+
+      const deleted = yield* StepRetention.makeStepRetention(sql).deleteActiveThreadSteps(
+        now,
+        betweenPages,
+      );
+      assert.isAtLeast(pageCalls, 2);
+      assert.equal(deleted, 0);
+      assert.include(yield* itemIds(threadId), candidateId);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "step node deletion avoids full-thread parent scans and preserves concurrent or multi-page children",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:node-plan-race");
+      const compactionRunId = RunId.make("run:node-plan-compaction");
+      const oldRunId = RunId.make("run:node-plan-old");
+      const rootOld = NodeId.make("node:plan-root-old");
+      const rootCompaction = NodeId.make("node:plan-root-compaction");
+      const orphanNode = NodeId.make("node:plan-orphan");
+      const multiPageParent = NodeId.make("node:plan-multipage-parent");
+      const raceParent = NodeId.make("node:plan-race-parent");
+      const lateChild = NodeId.make("node:plan-late-child");
+      const tailNode = NodeId.make("node:plan-tail-recycle");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        threadCreatedEvent("event:plan:thread", makeFixtureThread(threadId, now)),
+        runEvent(
+          "event:plan:old-run",
+          "run.created",
+          makeRun(threadId, oldRunId, now, { ordinal: 1 }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:root-old",
+          makeNode(threadId, rootOld, now, {
+            runId: oldRunId,
+            kind: "root_turn",
+            status: "completed",
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:orphan-node",
+          makeNode(threadId, orphanNode, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:orphan-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-orphan-item"), now, {
+            runId: oldRunId,
+            nodeId: orphanNode,
+            ordinal: 1,
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:mp-parent",
+          makeNode(threadId, multiPageParent, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:mp-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-mp-item"), now, {
+            runId: oldRunId,
+            nodeId: multiPageParent,
+            ordinal: 2,
+          }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:race-parent",
+          makeNode(threadId, raceParent, now, {
+            runId: oldRunId,
+            parentNodeId: rootOld,
+            rootNodeId: rootOld,
+            kind: "tool_call",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "event:plan:race-item",
+          makeDynamicToolItem(threadId, TurnItemId.make("plan-race-item"), now, {
+            runId: oldRunId,
+            nodeId: raceParent,
+            ordinal: 3,
+          }),
+        ),
+      ];
+      // Add > 200 filler nodes (mixing run_id IS NULL and run_id IS NOT NULL) before the page-2 child.
+      for (let i = 0; i < 210; i += 1) {
+        events.push(
+          nodeUpdatedEvent(
+            `event:plan:filler:${i}`,
+            makeNode(
+              threadId,
+              NodeId.make(`node:plan-filler-${i.toString().padStart(3, "0")}`),
+              now,
+              {
+                ...(i < 10 ? {} : { runId: oldRunId }),
+                parentNodeId: rootOld,
+                rootNodeId: rootOld,
+                kind: "assistant_message",
+                status: "completed",
+              },
+            ),
+          ),
+        );
+      }
+      events.push(
+        nodeUpdatedEvent(
+          "event:plan:mp-child",
+          makeNode(threadId, NodeId.make("node:plan-mp-child"), now, {
+            runId: oldRunId,
+            parentNodeId: multiPageParent,
+            rootNodeId: rootOld,
+            kind: "assistant_message",
+            status: "completed",
+          }),
+        ),
+        runEvent(
+          "event:plan:comp-run",
+          "run.created",
+          makeRun(threadId, compactionRunId, now, { ordinal: 2 }),
+        ),
+        nodeUpdatedEvent(
+          "event:plan:root-comp",
+          makeNode(threadId, rootCompaction, now, {
+            runId: compactionRunId,
+            kind: "root_turn",
+            status: "completed",
+          }),
+        ),
+        turnItemUpdatedEvent("event:plan:compaction", {
+          ...makeDynamicToolItem(threadId, TurnItemId.make("plan-compaction"), now, {
+            runId: compactionRunId,
+            nodeId: rootCompaction,
+            ordinal: 10,
+          }),
+          type: "compaction",
+          driver: TEST_PROVIDER_DRIVER,
+        } as unknown as OrchestrationV2TurnItem),
+        nodeUpdatedEvent(
+          "event:plan:tail-recycle",
+          makeNode(threadId, tailNode, now, {
+            runId: compactionRunId,
+            parentNodeId: rootCompaction,
+            rootNodeId: rootCompaction,
+            kind: "assistant_message",
+            status: "completed",
+          }),
+        ),
+      );
+      yield* ingest(events);
+      const [initialMax] = yield* sql<{ readonly max_rowid: number }>`
+        SELECT MAX(rowid) AS max_rowid FROM orchestration_v2_projection_nodes
+      `;
+      const prePassMaxRowId = initialMax?.max_rowid ?? 0;
+      yield* TestClock.adjust("8 days");
+
+      const deleteQueries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      let nonNullScanPages = 0;
+      const capture: Statement.Transformer = (statement) => {
+        const [query, params] = statement.compile();
+        if (query.includes("AND run_id IS NOT NULL")) {
+          nonNullScanPages += 1;
+        }
+        if (
+          query.includes("DELETE FROM orchestration_v2_projection_nodes") &&
+          query.includes("NOT EXISTS")
+        ) {
+          deleteQueries.push([query, params]);
+        }
+        return Effect.succeed(statement);
+      };
+
+      let insertedLateChild = false;
+      const betweenPages = Effect.gen(function* () {
+        // Trigger after page 2 of the non-null run scan finishes so both reader passes complete first.
+        if (!insertedLateChild && nonNullScanPages >= 2 && deleteQueries.length === 0) {
+          insertedLateChild = true;
+          // Delete the highest-rowid node so SQLite recycles a rowid <= prePassMaxRowId.
+          yield* sql`
+            DELETE FROM orchestration_v2_projection_nodes WHERE node_id = ${tailNode}
+          `;
+          yield* eventSink.write({
+            events: [
+              nodeUpdatedEvent(
+                "event:plan:late-child",
+                makeNode(threadId, lateChild, now, {
+                  runId: oldRunId,
+                  parentNodeId: raceParent,
+                  rootNodeId: rootOld,
+                  kind: "assistant_message",
+                  status: "completed",
+                }),
+              ),
+            ],
+          });
+        }
+      }).pipe(Effect.orDie);
+
+      yield* maintenance
+        .pruneSteps({ betweenPages, includeActiveThreads: true })
+        .pipe(Effect.provideService(Statement.CurrentTransformer, capture));
+
+      assert.isAtLeast(nonNullScanPages, 2);
+      assert.isTrue(insertedLateChild);
+      const [lateRow] = yield* sql<{ readonly row_id: number }>`
+        SELECT rowid AS row_id FROM orchestration_v2_projection_nodes WHERE node_id = ${lateChild}
+      `;
+      assert.isDefined(lateRow);
+      assert.isAtMost(lateRow.row_id, prePassMaxRowId);
+      assert.isAbove(deleteQueries.length, 0);
+      const deletedBatchParams = deleteQueries.flatMap(([, params]) => params);
+      assert.include(deletedBatchParams, raceParent);
+      assert.include(deletedBatchParams, orphanNode);
+      assert.notInclude(deletedBatchParams, multiPageParent);
+      for (const [query, params] of deleteQueries) {
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${query}`,
+          params,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_nodes_thread_run_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_turn_items_node_ordinal_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("orchestration_v2_projection_subagents_parent_node_idx"),
+          ),
+          plan.join(" | "),
+        );
+        assert.isTrue(
+          plan.some((detail) => detail.includes("idx_orchestration_events_agent_stream_sequence")),
+          plan.join(" | "),
+        );
+      }
+
+      const survivingNodes = (yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE node_id IN (${orphanNode}, ${multiPageParent}, ${raceParent}, ${lateChild})
+        ORDER BY node_id
+      `).map((row) => row.node_id);
+      assert.deepStrictEqual(survivingNodes, [lateChild, multiPageParent, raceParent]);
+    }).pipe(Effect.provide(layerTest)),
 );
