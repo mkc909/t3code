@@ -36,10 +36,13 @@ import * as McpServer from "effect/ai/McpServer";
 
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import {
+  makeMessage,
   makeRun,
   makeTurnItem,
+  messageUpdatedEvent,
   runEvent,
   threadCreatedEvent,
+  turnItemUpdatedEvent,
 } from "../../../testkit/PersistenceFixtures.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as ServerConfig from "../../config.ts";
@@ -1272,6 +1275,137 @@ it.effect("replays an attachment send after the client loses the reply", () => {
                 turns,
               }),
             ),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect("t3_queue resume clears queueHeld and still enforces usage-limit holds", () => {
+  const codexId = ProviderInstanceId.make("codex");
+  const otherId = ProviderInstanceId.make("codex-other");
+  const shell = McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null });
+  const failedRunId = RunId.make("mcp-core-failed-run");
+  const failedNodeId = NodeId.make("mcp-core-failed-node");
+  const queuedRunId = RunId.make("mcp-core-queued-run");
+  const queuedMsgId = MessageId.make("mcp-core-queued-msg");
+  const codexSelection = { instanceId: codexId, model: "gpt-5" };
+  const otherSelection = { instanceId: otherId, model: "gpt-5" };
+  const baseAdapter = (instanceId: ProviderInstanceId) =>
+    McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-5",
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns: [],
+    });
+  return Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const server = yield* McpServer.McpServer;
+    const now = shell.createdAt;
+    yield* eventSink.write({
+      events: [
+        runEvent(
+          "seed:queue-resume:failed",
+          "run.created",
+          makeRun(threadId, failedRunId, now, {
+            ordinal: 1,
+            providerInstanceId: codexId,
+            modelSelection: codexSelection,
+            rootNodeId: failedNodeId,
+            status: "failed",
+            completedAt: now,
+          }),
+        ),
+        turnItemUpdatedEvent(
+          "seed:queue-resume:error",
+          makeTurnItem(threadId, TurnItemId.make("mcp-core-error-item"), now, {
+            runId: failedRunId,
+            nodeId: failedNodeId,
+            ordinal: 1,
+            status: "failed",
+            type: "error",
+            failure: {
+              class: "usage_limit",
+              message: "Plan limit reached.",
+              resetAt: "2099-01-01T00:00:00.000Z",
+              code: "usageLimitExceeded",
+              retryable: null,
+            },
+          }),
+        ),
+        messageUpdatedEvent(
+          "seed:queue-resume:msg",
+          makeMessage(threadId, queuedMsgId, now, {
+            role: "user",
+            text: "Queued follow-up",
+            followsThreadSelection: true,
+          }),
+        ),
+        runEvent(
+          "seed:queue-resume:queued",
+          "run.created",
+          makeRun(threadId, queuedRunId, now, {
+            ordinal: 2,
+            providerInstanceId: codexId,
+            modelSelection: codexSelection,
+            userMessageId: queuedMsgId,
+            status: "queued",
+            queuePosition: 1,
+            queueHeld: true,
+          }),
+        ),
+      ],
+    });
+    const resume = () =>
+      server
+        .callTool({ name: "t3_queue", arguments: { action: "resume", threadId } })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const blocked = yield* resume();
+    expect(blocked.isError).toBe(true);
+    expect(declaredFailure(blocked)).toMatchObject({
+      message: expect.stringContaining("Continue the limited thread before resuming its queue."),
+    });
+    expect(
+      (yield* threads.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === queuedRunId,
+      )?.queueHeld,
+    ).toBe(true);
+
+    yield* threads.dispatch({
+      type: "provider.switch",
+      commandId: CommandId.make("mcp-core-switch-for-resume"),
+      threadId,
+      modelSelection: otherSelection,
+    });
+    const resumed = yield* resume();
+    expect(resumed.isError).toBe(false);
+    expect(resumed.structuredContent).toMatchObject({ sequence: expect.any(Number) });
+    expect(
+      (yield* threads.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === queuedRunId,
+      )?.queueHeld,
+    ).toBe(false);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(
+          layerCoreSupport({
+            seedThreads: [shell],
+            adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([
+              baseAdapter(codexId),
+              baseAdapter(otherId),
+            ]),
           }),
         ),
       ),
