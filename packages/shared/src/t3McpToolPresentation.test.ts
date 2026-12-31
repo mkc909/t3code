@@ -39,6 +39,13 @@ describe("resolveT3McpSummaryAction", () => {
       "queue-list",
     );
     expect(resolveT3McpSummaryAction("t3_queue", { action: "edit" })).toBe("queue-edit");
+    expect(resolveT3McpSummaryAction("mcp__t3-code__t3_queue", { action: "resume" })).toBe(
+      "queue-edit",
+    );
+    expect(resolveT3McpToolPresentation("t3_queue", { action: "resume" })).toEqual({
+      displayName: "Resume queued messages",
+      logo: "t3-code",
+    });
     expect(resolveT3McpSummaryAction("t3_thread_transfer", { action: "status" })).toBe(
       "thread-transfers",
     );

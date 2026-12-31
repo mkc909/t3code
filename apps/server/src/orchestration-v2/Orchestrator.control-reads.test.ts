@@ -35,6 +35,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -5234,3 +5235,194 @@ it.effect("a wake reads a delegated child's history only to join an open follow-
     assert.lengthOf(yield* tasks, 4);
   }).pipe(Effect.provide(layerTest)),
 );
+
+const singleThreadCapabilities = {
+  ...CodexProviderCapabilities,
+  sessions: {
+    ...CodexProviderCapabilities.sessions,
+    supportsMultipleProviderThreadsPerSession: false,
+  },
+};
+
+const makeBackgroundWorkAdapter = (
+  targetInstanceId: ProviderInstanceId,
+  hasPendingBackgroundWork: Effect.Effect<boolean>,
+  options?: { readonly idleTimeoutMs?: number },
+): typeof adapter => ({
+  ...adapter,
+  instanceId: targetInstanceId,
+  planSelectionTransition: () => Effect.succeed({ type: "restart_session" as const }),
+  openSession: ({ providerSessionId, runtimePolicy }) =>
+    Effect.map(
+      DateTime.now,
+      (now) =>
+        ({
+          instanceId: targetInstanceId,
+          driver: adapter.driver,
+          providerSessionId,
+          ...(options?.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+          providerSession: {
+            id: providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: targetInstanceId,
+            status: "ready",
+            cwd: runtimePolicy.cwd,
+            model: modelSelection.model,
+            capabilities: singleThreadCapabilities,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          hasPendingBackgroundWork,
+          close: Effect.void,
+          events: Stream.never,
+        }) as unknown as ProviderAdapter.ProviderAdapterSessionRuntime,
+    ),
+});
+
+it.effect(
+  "probing background work during provider.switch does not renew the session idle timer",
+  () =>
+    Effect.gen(function* () {
+      const pending = yield* Ref.make(true);
+      const otherInstanceId = ProviderInstanceId.make("codex-other");
+      const layer = makeTestLayer(
+        undefined,
+        makeBackgroundWorkAdapter(instanceId, Ref.get(pending), { idleTimeoutMs: 60_000 }),
+        makeBackgroundWorkAdapter(otherInstanceId, Effect.succeed(false)),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const threadId = ThreadId.make("thread:probe-no-touch");
+        const sessionId = ProviderSessionId.make("session:probe-no-touch");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-probe-no-touch"),
+          threadId,
+          projectId: ProjectId.make("project:probe-no-touch"),
+          title: "Probe no touch",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* providerSessions.open({
+          threadId,
+          providerSessionId: sessionId,
+          modelSelection,
+          runtimePolicy: {
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        });
+        yield* TestClock.adjust(30_000);
+        assert.isTrue(yield* providerSessions.isLive(sessionId));
+        const blocked = yield* orchestrator
+          .dispatch({
+            type: "provider.switch",
+            commandId: CommandId.make("switch-probe-no-touch"),
+            threadId,
+            modelSelection: { instanceId: otherInstanceId, model: modelSelection.model },
+          })
+          .pipe(Effect.result);
+        assert.ok(Result.isFailure(blocked));
+        assert.instanceOf(blocked.failure, Orchestrator.OrchestratorDispatchError);
+        assert.include(String(blocked.failure.cause), "background agents or commands");
+        yield* Ref.set(pending, false);
+        yield* TestClock.adjust(30_000);
+        assert.isFalse(yield* providerSessions.isLive(sessionId));
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect("idle thread.stop detaches only live sessions reporting pending background work", () => {
+  const otherInstanceId = ProviderInstanceId.make("codex-other");
+  const layer = makeTestLayer(
+    undefined,
+    makeBackgroundWorkAdapter(instanceId, Effect.succeed(true)),
+    makeBackgroundWorkAdapter(otherInstanceId, Effect.succeed(false)),
+  );
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const threadId = ThreadId.make("thread:stop-stuck-session");
+    const stuckSessionId = ProviderSessionId.make("session:stop-stuck");
+    const idleSessionId = ProviderSessionId.make("session:stop-idle");
+    const runtimePolicy = {
+      cwd: process.cwd(),
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+    };
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-stop-stuck-session"),
+      threadId,
+      projectId: ProjectId.make("project:stop-stuck-session"),
+      title: "Stop stuck session",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* providerSessions.open({
+      threadId,
+      providerSessionId: stuckSessionId,
+      modelSelection,
+      runtimePolicy,
+    });
+    yield* providerSessions.open({
+      threadId,
+      providerSessionId: idleSessionId,
+      modelSelection: { instanceId: otherInstanceId, model: modelSelection.model },
+      runtimePolicy,
+    });
+    const stopCommandId = CommandId.make("stop-stuck-session-cmd");
+    const stopped = yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: stopCommandId,
+      threadId,
+      reason: "Stop stuck session.",
+    });
+    assert.deepEqual(
+      stopped.storedEvents
+        .filter(({ event }) => event.type === "provider-session.detached")
+        .map(({ event }) =>
+          event.type === "provider-session.detached"
+            ? { id: event.payload.providerSessionId, reason: event.payload.reason }
+            : null,
+        ),
+      [{ id: stuckSessionId, reason: "Stop stuck session." }],
+    );
+    assert.deepEqual(
+      (yield* outbox.listByCommandId(stopCommandId)).map((effect) => effect.request),
+      [
+        {
+          type: "provider-session.detach",
+          providerSessionId: stuckSessionId,
+          detail: "Stop stuck session.",
+        },
+      ],
+    );
+    assert.deepEqual(
+      (yield* projections.getThreadProjection(threadId)).providerSessions.map((s) => s.id),
+      [idleSessionId],
+    );
+    const switched = yield* orchestrator.dispatch({
+      type: "provider.switch",
+      commandId: CommandId.make("switch-after-stop-stuck"),
+      threadId,
+      modelSelection: { instanceId: otherInstanceId, model: modelSelection.model },
+    });
+    assert.isAbove(switched.sequence, stopped.sequence);
+  }).pipe(Effect.provide(layer));
+});

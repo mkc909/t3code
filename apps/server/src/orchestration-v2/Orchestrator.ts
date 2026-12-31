@@ -2222,7 +2222,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     options?: { readonly includeDetachedCommands?: boolean },
   ) {
     const session = yield* providerSessions
-      .get(detaching.id)
+      .get(detaching.id, { touchActivity: false })
       .pipe(Effect.orElseSucceed(() => Option.none()));
     if (Option.isNone(session)) return false;
     const runtime = session.value;
@@ -17521,6 +17521,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         childThreadIds: new Set(),
         now,
       });
+    }
+    if (target === undefined) {
+      const { providerSessions: attachedSessions } = yield* loadProjectionForCommand(command, [
+        "providerSessions",
+      ]);
+      const detachReason = command.reason ?? "Thread stopped.";
+      for (const session of attachedSessions) {
+        if (session.status === "stopped" || session.status === "error") continue;
+        if (!(yield* sessionHasBackgroundWork(session, projection.providerThreads))) continue;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "provider-session.detached",
+          threadId: command.threadId,
+          driver: session.driver,
+          providerInstanceId: session.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            providerSessionId: session.id,
+            detachedAt: now,
+            reason: detachReason,
+          },
+        });
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:${command.commandId}:provider-session.detach:${session.id}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-session.detach" as const,
+              providerSessionId: session.id,
+              detail: detachReason,
+            },
+          },
+        ]);
+      }
     }
     yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
     yield* cancelIdleOrphans({ command, events, projection });
